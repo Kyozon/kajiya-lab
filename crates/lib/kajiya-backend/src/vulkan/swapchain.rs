@@ -227,7 +227,7 @@ impl Swapchain {
         let acquire_semaphore = self.acquire_semaphores[self.next_semaphore];
         let rendering_finished_semaphore = self.rendering_finished_semaphores[self.next_semaphore];
 
-        let present_index = unsafe {
+        let image_index = unsafe {
             self.fns.acquire_next_image(
                 self.raw,
                 std::u64::MAX,
@@ -237,14 +237,12 @@ impl Swapchain {
         }
         .map(|(val, _)| val as usize);
 
-        match present_index {
-            Ok(present_index) => {
-                assert_eq!(present_index, self.next_semaphore);
-
+        match image_index {
+            Ok(image_index) => {
                 self.next_semaphore = (self.next_semaphore + 1) % self.images.len();
                 Ok(SwapchainImage {
-                    image: self.images[present_index].clone(),
-                    image_index: present_index as u32,
+                    image: self.images[image_index].clone(),
+                    image_index: image_index as u32,
                     acquire_semaphore,
                     rendering_finished_semaphore,
                 })
