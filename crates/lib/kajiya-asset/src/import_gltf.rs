@@ -1,7 +1,9 @@
 // Based on `import.rs` in the `gltf` crate, but modified not to load images (we do that separately).
 
+use anyhow::Context as _;
 use bytes::Bytes;
-use gltf::{buffer, image, Document, Error, Gltf, Result};
+use gltf::{buffer, image, Document, Error, Glb, Gltf, Result};
+use serde_json::Value;
 use std::{fs, io, path::Path};
 
 use crate::image::ImageSource;
@@ -166,6 +168,47 @@ fn import_path(path: &Path) -> Result<Import> {
     let file = fs::File::open(path).map_err(Error::Io)?;
     let reader = io::BufReader::new(file);
     import_impl(Gltf::from_reader_without_validation(reader)?, Some(base))
+}
+
+fn material_emissive_strengths_from_json(json: &[u8]) -> anyhow::Result<Vec<f32>> {
+    let root: Value = serde_json::from_slice(json).context("Parsing glTF JSON")?;
+
+    Ok(root
+        .get("materials")
+        .and_then(Value::as_array)
+        .map(|materials| {
+            materials
+                .iter()
+                .map(|material| {
+                    material
+                        .get("extensions")
+                        .and_then(|extensions| {
+                            extensions.get("KHR_materials_emissive_strength")
+                        })
+                        .and_then(|extension| extension.get("emissiveStrength"))
+                        .and_then(Value::as_f64)
+                        .map(|strength| strength as f32)
+                        .unwrap_or(1.0)
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub fn import_material_emissive_strengths(path: &Path) -> anyhow::Result<Vec<f32>> {
+    let bytes = fs::read(path).with_context(|| format!("Reading glTF from {:?}", path))?;
+
+    let json = if bytes.starts_with(b"glTF") {
+        Glb::from_slice(&bytes)
+            .context("Parsing binary glTF container")?
+            .json
+            .into_owned()
+    } else {
+        bytes
+    };
+
+    material_emissive_strengths_from_json(&json)
+        .with_context(|| format!("Reading emissive strengths from {:?}", path))
 }
 
 /// Import some glTF 2.0 from the file system.

@@ -1595,6 +1595,7 @@ dependencies = [
  "kajiya-backend",
  "log",
  "mikktspace",
+ "serde_json",
  "turbosloth",
  "urlencoding",
 ]

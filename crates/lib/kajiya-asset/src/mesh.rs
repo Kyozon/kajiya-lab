@@ -120,6 +120,7 @@ fn get_gltf_texture_source(tex: gltf::texture::Texture) -> Option<String> {
 fn load_gltf_material(
     mat: &gltf::material::Material,
     document_images: &[ImageSource],
+    emissive_strength: f32,
 ) -> (Vec<MeshMaterialMap>, MeshMaterial) {
     const DEFAULT_MAP_TRANSFORM: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut map_transforms: [[f32; 6]; 4] = [DEFAULT_MAP_TRANSFORM; 4];
@@ -231,7 +232,10 @@ fn load_gltf_material(
         }
     }
 
-    let emissive = mat.emissive_factor();
+    let mut emissive = mat.emissive_factor();
+    emissive.iter_mut().for_each(|channel| {
+        *channel *= emissive_strength;
+    });
 
     let base_color_mult = mat.pbr_metallic_roughness().base_color_factor();
     let roughness_mult = mat.pbr_metallic_roughness().roughness_factor();
@@ -278,6 +282,8 @@ impl LazyWorker for LoadGltfScene {
     async fn run(self, _ctx: RunContext) -> Self::Output {
         let (gltf, buffers, imgs) = crate::import_gltf::import(&self.path)
             .with_context(|| format!("Loading GLTF scene from {:?}", self.path))?;
+        let emissive_strengths = crate::import_gltf::import_material_emissive_strengths(&self.path)
+            .with_context(|| format!("Loading GLTF emissive strengths from {:?}", self.path))?;
 
         if let Some(scene) = gltf.default_scene().or_else(|| gltf.scenes().next()) {
             let mut res: TriangleMesh = TriangleMesh::default();
@@ -292,8 +298,13 @@ impl LazyWorker for LoadGltfScene {
                         let res_material_index = res.materials.len() as u32;
 
                         {
+                            let emissive_strength = prim
+                                .material()
+                                .index()
+                                .and_then(|index| emissive_strengths.get(index).copied())
+                                .unwrap_or(1.0);
                             let (mut maps, mut material) =
-                                load_gltf_material(&prim.material(), imgs.as_slice());
+                                load_gltf_material(&prim.material(), imgs.as_slice(), emissive_strength);
 
                             let map_base = res.maps.len() as u32;
                             for id in material.maps.iter_mut() {
