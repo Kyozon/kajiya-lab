@@ -1,9 +1,9 @@
-// Based on `import.rs` in the `gltf` crate, but modified not to load images (we do that separately).
+// Based on `import.rs` in the `gltf` crate, but modified not to decode images
+// because we import the encoded image payload separately.
 
-use anyhow::Context as _;
+use std::borrow::Cow;
 use bytes::Bytes;
-use gltf::{buffer, image, Document, Error, Glb, Gltf, Result};
-use serde_json::Value;
+use gltf::{buffer, image, Document, Error, Gltf, Result};
 use std::{fs, io, path::Path};
 
 use crate::image::ImageSource;
@@ -25,7 +25,7 @@ enum Scheme<'a> {
     File(&'a str),
 
     /// `../foo`, etc.
-    Relative,
+    Relative(Cow<'a, str>),
 
     /// Placeholder for an unsupported URI scheme identifier.
     Unsupported,
@@ -34,27 +34,26 @@ enum Scheme<'a> {
 impl<'a> Scheme<'a> {
     fn parse(uri: &str) -> Scheme<'_> {
         if uri.contains(':') {
-            #[allow(clippy::manual_strip)]
-            #[allow(clippy::iter_nth_zero)]
-            if uri.starts_with("data:") {
-                let match0 = &uri["data:".len()..].split(";base64,").nth(0);
-                let match1 = &uri["data:".len()..].split(";base64,").nth(1);
-                if match1.is_some() {
-                    Scheme::Data(Some(match0.unwrap()), match1.unwrap())
-                } else if match0.is_some() {
-                    Scheme::Data(None, match0.unwrap())
-                } else {
-                    Scheme::Unsupported
+            if let Some(rest) = uri.strip_prefix("data:") {
+                let mut it = rest.split(";base64,");
+
+                match (it.next(), it.next()) {
+                    (match0_opt, Some(match1)) => Scheme::Data(match0_opt, match1),
+                    (Some(match0), _) => Scheme::Data(None, match0),
+                    _ => Scheme::Unsupported,
                 }
-            } else if uri.starts_with("file://") {
-                Scheme::File(&uri["file://".len()..])
-            } else if uri.starts_with("file:") {
-                Scheme::File(&uri["file:".len()..])
+            } else if let Some(rest) = uri.strip_prefix("file://") {
+                Scheme::File(rest)
+            } else if let Some(rest) = uri.strip_prefix("file:") {
+                Scheme::File(rest)
             } else {
                 Scheme::Unsupported
             }
         } else {
-            Scheme::Relative
+            match urlencoding::decode(uri) {
+                Ok(path) => Scheme::Relative(path),
+                Err(_) => Scheme::Unsupported,
+            }
         }
     }
 
@@ -64,7 +63,7 @@ impl<'a> Scheme<'a> {
             // Example: "uri" : "data:application/octet-stream;base64,wsVHPgA...."
             Scheme::Data(_, base64) => base64::decode(base64).map_err(Error::Base64),
             Scheme::File(path) if base.is_some() => read_to_end(path),
-            Scheme::Relative if base.is_some() => read_to_end(base.unwrap().join(uri)),
+            Scheme::Relative(path) if base.is_some() => read_to_end(base.unwrap().join(&*path)),
             Scheme::Unsupported => Err(Error::UnsupportedScheme),
             _ => Err(Error::ExternalReferenceInSliceImport),
         }
@@ -125,9 +124,6 @@ pub fn import_image_data(
     for image in document.images() {
         match image.source() {
             image::Source::Uri { uri, mime_type: _ } if base.is_some() => {
-                let uri = urlencoding::decode(uri).map_err(|_| Error::UnsupportedScheme)?;
-                let uri = uri.as_ref();
-
                 match Scheme::parse(uri) {
                     Scheme::Data(Some(_mime_type), base64) => {
                         let bytes = base64::decode(base64).map_err(Error::Base64)?;
@@ -136,10 +132,10 @@ pub fn import_image_data(
                     Scheme::Data(None, ..) => return Err(Error::ExternalReferenceInSliceImport),
                     Scheme::Unsupported => return Err(Error::UnsupportedScheme),
                     Scheme::File(path) => images.push(ImageSource::File(path.into())),
-                    Scheme::Relative if base.is_some() => {
-                        images.push(ImageSource::File(base.unwrap().join(uri)))
+                    Scheme::Relative(path) if base.is_some() => {
+                        images.push(ImageSource::File(base.unwrap().join(&*path)))
                     }
-                    Scheme::Relative => return Err(Error::UnsupportedScheme),
+                    Scheme::Relative(_) => return Err(Error::UnsupportedScheme),
                 }
             }
             image::Source::View { view, mime_type: _ } => {
@@ -168,47 +164,6 @@ fn import_path(path: &Path) -> Result<Import> {
     let file = fs::File::open(path).map_err(Error::Io)?;
     let reader = io::BufReader::new(file);
     import_impl(Gltf::from_reader_without_validation(reader)?, Some(base))
-}
-
-fn material_emissive_strengths_from_json(json: &[u8]) -> anyhow::Result<Vec<f32>> {
-    let root: Value = serde_json::from_slice(json).context("Parsing glTF JSON")?;
-
-    Ok(root
-        .get("materials")
-        .and_then(Value::as_array)
-        .map(|materials| {
-            materials
-                .iter()
-                .map(|material| {
-                    material
-                        .get("extensions")
-                        .and_then(|extensions| {
-                            extensions.get("KHR_materials_emissive_strength")
-                        })
-                        .and_then(|extension| extension.get("emissiveStrength"))
-                        .and_then(Value::as_f64)
-                        .map(|strength| strength as f32)
-                        .unwrap_or(1.0)
-                })
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
-pub fn import_material_emissive_strengths(path: &Path) -> anyhow::Result<Vec<f32>> {
-    let bytes = fs::read(path).with_context(|| format!("Reading glTF from {:?}", path))?;
-
-    let json = if bytes.starts_with(b"glTF") {
-        Glb::from_slice(&bytes)
-            .context("Parsing binary glTF container")?
-            .json
-            .into_owned()
-    } else {
-        bytes
-    };
-
-    material_emissive_strengths_from_json(&json)
-        .with_context(|| format!("Reading emissive strengths from {:?}", path))
 }
 
 /// Import some glTF 2.0 from the file system.
