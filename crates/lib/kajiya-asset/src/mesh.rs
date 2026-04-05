@@ -2,7 +2,7 @@
 #![allow(unused_imports)]
 
 use byteorder::{ByteOrder, NativeEndian, WriteBytesExt};
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Affine3A, Mat4, Quat, Vec3, Vec4};
 use gltf::texture::TextureTransform;
 use kajiya_backend::bytes::into_byte_vec;
 /*use render_core::{
@@ -108,6 +108,359 @@ fn iter_gltf_node_tree<F: FnMut(&gltf::scene::Node, Mat4)>(
     for child in node.children() {
         iter_gltf_node_tree(&child, xform, f);
     }
+}
+
+fn append_gltf_mesh(
+    res: &mut TriangleMesh,
+    mesh: gltf::Mesh,
+    xform: Mat4,
+    buffers: &[bytes::Bytes],
+    imgs: &[ImageSource],
+) {
+    let flip_winding_order = xform.determinant() < 0.0;
+
+    for prim in mesh.primitives() {
+        let reader = prim.reader(|buffer| Some(&buffers[buffer.index()]));
+
+        let res_material_index = res.materials.len() as u32;
+
+        {
+            let (mut maps, mut material) = load_gltf_material(&prim.material(), imgs);
+
+            let map_base = res.maps.len() as u32;
+            for id in material.maps.iter_mut() {
+                *id += map_base;
+            }
+
+            res.materials.push(material);
+            res.maps.append(&mut maps);
+        }
+
+        let positions = if let Some(iter) = reader.read_positions() {
+            iter.collect::<Vec<_>>()
+        } else {
+            continue;
+        };
+
+        let normals = if let Some(iter) = reader.read_normals() {
+            iter.collect::<Vec<_>>()
+        } else {
+            continue;
+        };
+
+        let (mut tangents, tangents_found) = if let Some(iter) = reader.read_tangents() {
+            (iter.collect::<Vec<_>>(), true)
+        } else {
+            (vec![[1.0, 0.0, 0.0, 0.0]; positions.len()], false)
+        };
+
+        let (mut uvs, uvs_found) = if let Some(iter) = reader.read_tex_coords(0) {
+            (iter.into_f32().collect::<Vec<_>>(), true)
+        } else {
+            (vec![[0.0, 0.0]; positions.len()], false)
+        };
+
+        let mut colors = if let Some(iter) = reader.read_colors(0) {
+            iter.into_rgba_f32().collect::<Vec<_>>()
+        } else {
+            vec![[1.0, 1.0, 1.0, 1.0]; positions.len()]
+        };
+
+        let mut material_ids = vec![res_material_index; positions.len()];
+
+        let mut indices: Vec<u32>;
+        {
+            if let Some(indices_reader) = reader.read_indices() {
+                indices = indices_reader.into_u32().collect();
+            } else {
+                if positions.is_empty() {
+                    continue;
+                }
+
+                match prim.mode() {
+                    gltf::mesh::Mode::Triangles => {
+                        indices = (0..positions.len() as u32).collect();
+                    }
+                    _ => {
+                        panic!("Primitive mode {:?} not supported yet", prim.mode());
+                    }
+                }
+            }
+
+            if flip_winding_order {
+                for tri in indices.chunks_exact_mut(3) {
+                    tri.swap(0, 2);
+                }
+            }
+        }
+
+        if !tangents_found && uvs_found {
+            log::trace!("Mesh had UVs but no tangents. Calculating the tangents...");
+
+            mikktspace::generate_tangents(&mut TangentCalcContext {
+                indices: indices.as_slice(),
+                positions: positions.as_slice(),
+                normals: normals.as_slice(),
+                uvs: uvs.as_slice(),
+                tangents: tangents.as_mut_slice(),
+            });
+        }
+
+        let base_index = res.positions.len() as u32;
+        for index in &mut indices {
+            *index += base_index;
+        }
+
+        res.indices.append(&mut indices);
+        res.colors.append(&mut colors);
+        res.material_ids.append(&mut material_ids);
+
+        for v in positions {
+            let pos = (xform * Vec3::from(v).extend(1.0)).truncate();
+            res.positions.push(pos.into());
+        }
+
+        for v in normals {
+            let norm = (xform * Vec3::from(v).extend(0.0)).truncate().normalize();
+            res.normals.push(norm.into());
+        }
+
+        for v in tangents {
+            let v = Vec4::from(v);
+            let t = (xform * v.truncate().extend(0.0)).truncate().normalize();
+            res.tangents.push(
+                t.extend(v.w * if flip_winding_order { -1.0 } else { 1.0 })
+                    .into(),
+            );
+        }
+
+        res.uvs.append(&mut uvs);
+    }
+}
+
+fn load_gltf_mesh(
+    mesh: gltf::Mesh,
+    buffers: &[bytes::Bytes],
+    imgs: &[ImageSource],
+) -> TriangleMesh {
+    let mut res = TriangleMesh::default();
+    append_gltf_mesh(&mut res, mesh, Mat4::IDENTITY, buffers, imgs);
+    res
+}
+
+fn read_accessor_vec3(
+    gltf: &gltf::Document,
+    buffers: &[bytes::Bytes],
+    accessor_index: usize,
+) -> anyhow::Result<Vec<[f32; 3]>> {
+    let accessor = gltf
+        .accessors()
+        .nth(accessor_index)
+        .with_context(|| format!("Invalid glTF accessor {}", accessor_index))?;
+
+    gltf::accessor::Iter::<[f32; 3]>::new(accessor, |buffer| Some(&buffers[buffer.index()]))
+        .map(|iter| iter.collect::<Vec<_>>())
+        .with_context(|| format!("Accessor {} is not a vec3 float accessor", accessor_index))
+}
+
+fn read_accessor_vec4(
+    gltf: &gltf::Document,
+    buffers: &[bytes::Bytes],
+    accessor_index: usize,
+) -> anyhow::Result<Vec<[f32; 4]>> {
+    let accessor = gltf
+        .accessors()
+        .nth(accessor_index)
+        .with_context(|| format!("Invalid glTF accessor {}", accessor_index))?;
+
+    gltf::accessor::Iter::<[f32; 4]>::new(accessor, |buffer| Some(&buffers[buffer.index()]))
+        .map(|iter| iter.collect::<Vec<_>>())
+        .with_context(|| format!("Accessor {} is not a vec4 float accessor", accessor_index))
+}
+
+fn load_gpu_instancing_transforms(
+    gltf: &gltf::Document,
+    node: &gltf::scene::Node,
+    buffers: &[bytes::Bytes],
+) -> anyhow::Result<Option<Vec<Mat4>>> {
+    let Some(extension) = node.extension_value("EXT_mesh_gpu_instancing") else {
+        return Ok(None);
+    };
+
+    let Some(attributes) = extension.get("attributes").and_then(|value| value.as_object()) else {
+        return Ok(None);
+    };
+
+    let translations = attributes
+        .get("TRANSLATION")
+        .and_then(|value| value.as_u64())
+        .map(|index| read_accessor_vec3(gltf, buffers, index as usize))
+        .transpose()?;
+    let rotations = attributes
+        .get("ROTATION")
+        .and_then(|value| value.as_u64())
+        .map(|index| read_accessor_vec4(gltf, buffers, index as usize))
+        .transpose()?;
+    let scales = attributes
+        .get("SCALE")
+        .and_then(|value| value.as_u64())
+        .map(|index| read_accessor_vec3(gltf, buffers, index as usize))
+        .transpose()?;
+
+    let instance_count = translations
+        .as_ref()
+        .map(|values| values.len())
+        .or_else(|| rotations.as_ref().map(|values| values.len()))
+        .or_else(|| scales.as_ref().map(|values| values.len()));
+
+    let Some(instance_count) = instance_count else {
+        return Ok(None);
+    };
+
+    let mut transforms = Vec::with_capacity(instance_count);
+    for instance_index in 0..instance_count {
+        let translation = translations
+            .as_ref()
+            .map(|values| values[instance_index])
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let rotation = rotations
+            .as_ref()
+            .map(|values| values[instance_index])
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let scale = scales
+            .as_ref()
+            .map(|values| values[instance_index])
+            .unwrap_or([1.0, 1.0, 1.0]);
+
+        transforms.push(Mat4::from_scale_rotation_translation(
+            Vec3::from(scale),
+            Quat::from_xyzw(rotation[0], rotation[1], rotation[2], rotation[3]),
+            Vec3::from(translation),
+        ));
+    }
+
+    Ok(Some(transforms))
+}
+
+pub struct GltfScenePrototype {
+    pub source_mesh_index: usize,
+    pub mesh: TriangleMesh,
+}
+
+pub struct GltfSceneInstance {
+    pub prototype_index: usize,
+    pub transform: Affine3A,
+}
+
+pub struct LoadedGltfScene {
+    pub prototypes: Vec<GltfScenePrototype>,
+    pub instances: Vec<GltfSceneInstance>,
+}
+
+pub fn load_gltf_scene_with_instancing(
+    path: &Path,
+    scale: f32,
+    rotation: Quat,
+) -> anyhow::Result<LoadedGltfScene> {
+    let (gltf, buffers, imgs) = crate::import_gltf::import(path)
+        .with_context(|| format!("Loading GLTF scene from {:?}", path))?;
+
+    let Some(scene) = gltf.default_scene().or_else(|| gltf.scenes().next()) else {
+        return Err(anyhow::anyhow!("No default scene found in gltf"));
+    };
+
+    let mut prototypes = Vec::<GltfScenePrototype>::new();
+    let mut prototype_by_mesh = std::collections::HashMap::<usize, usize>::new();
+    let mut instances = Vec::<GltfSceneInstance>::new();
+
+    fn ensure_prototype(
+        prototypes: &mut Vec<GltfScenePrototype>,
+        prototype_by_mesh: &mut std::collections::HashMap<usize, usize>,
+        mesh: gltf::Mesh,
+        buffers: &[bytes::Bytes],
+        imgs: &[ImageSource],
+    ) -> usize {
+        let mesh_index = mesh.index();
+        if let Some(index) = prototype_by_mesh.get(&mesh.index()) {
+            return *index;
+        }
+
+        let prototype_index = prototypes.len();
+        prototypes.push(GltfScenePrototype {
+            source_mesh_index: mesh_index,
+            mesh: load_gltf_mesh(mesh, buffers, imgs),
+        });
+        prototype_by_mesh.insert(mesh_index, prototype_index);
+        prototype_index
+    }
+
+    fn visit_node(
+        gltf: &gltf::Document,
+        node: &gltf::scene::Node,
+        xform: Mat4,
+        buffers: &[bytes::Bytes],
+        imgs: &[ImageSource],
+        prototypes: &mut Vec<GltfScenePrototype>,
+        prototype_by_mesh: &mut std::collections::HashMap<usize, usize>,
+        instances: &mut Vec<GltfSceneInstance>,
+    ) -> anyhow::Result<()> {
+        let node_xform = xform * Mat4::from_cols_array_2d(&node.transform().matrix());
+
+        if let Some(mesh) = node.mesh() {
+            let prototype_index = ensure_prototype(prototypes, prototype_by_mesh, mesh, buffers, imgs);
+            if let Some(instance_transforms) = load_gpu_instancing_transforms(gltf, node, buffers)? {
+                for instance_xform in instance_transforms {
+                    instances.push(GltfSceneInstance {
+                        prototype_index,
+                        transform: Affine3A::from_mat4(node_xform * instance_xform),
+                    });
+                }
+            } else {
+                instances.push(GltfSceneInstance {
+                    prototype_index,
+                    transform: Affine3A::from_mat4(node_xform),
+                });
+            }
+        }
+
+        for child in node.children() {
+            visit_node(
+                gltf,
+                &child,
+                node_xform,
+                buffers,
+                imgs,
+                prototypes,
+                prototype_by_mesh,
+                instances,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    let root_xform = Mat4::from_scale_rotation_translation(
+        Vec3::splat(scale),
+        rotation,
+        Vec3::ZERO,
+    );
+    for node in scene.nodes() {
+        visit_node(
+            &gltf,
+            &node,
+            root_xform,
+            buffers.as_slice(),
+            imgs.as_slice(),
+            &mut prototypes,
+            &mut prototype_by_mesh,
+            &mut instances,
+        )?;
+    }
+
+    Ok(LoadedGltfScene {
+        prototypes,
+        instances,
+    })
 }
 
 fn get_gltf_texture_source(tex: gltf::texture::Texture) -> Option<String> {
@@ -288,145 +641,7 @@ impl LazyWorker for LoadGltfScene {
 
             let mut process_node = |node: &gltf::scene::Node, xform: Mat4| {
                 if let Some(mesh) = node.mesh() {
-                    let flip_winding_order = xform.determinant() < 0.0;
-
-                    for prim in mesh.primitives() {
-                        let reader = prim.reader(|buffer| Some(&buffers[buffer.index()]));
-
-                        let res_material_index = res.materials.len() as u32;
-
-                        {
-                            let (mut maps, mut material) =
-                                load_gltf_material(&prim.material(), imgs.as_slice());
-
-                            let map_base = res.maps.len() as u32;
-                            for id in material.maps.iter_mut() {
-                                *id += map_base;
-                            }
-
-                            res.materials.push(material);
-                            res.maps.append(&mut maps);
-                        }
-
-                        // Collect positions (required)
-                        let positions = if let Some(iter) = reader.read_positions() {
-                            iter.collect::<Vec<_>>()
-                        } else {
-                            return;
-                        };
-
-                        // Collect normals (required)
-                        let normals = if let Some(iter) = reader.read_normals() {
-                            iter.collect::<Vec<_>>()
-                        } else {
-                            return;
-                        };
-
-                        // Collect tangents (optional)
-                        let (mut tangents, tangents_found) =
-                            if let Some(iter) = reader.read_tangents() {
-                                (iter.collect::<Vec<_>>(), true)
-                            } else {
-                                (vec![[1.0, 0.0, 0.0, 0.0]; positions.len()], false)
-                            };
-
-                        // Collect uvs (optional)
-                        let (mut uvs, uvs_found) = if let Some(iter) = reader.read_tex_coords(0) {
-                            (iter.into_f32().collect::<Vec<_>>(), true)
-                        } else {
-                            (vec![[0.0, 0.0]; positions.len()], false)
-                        };
-
-                        // Collect colors (optional)
-                        let mut colors = if let Some(iter) = reader.read_colors(0) {
-                            iter.into_rgba_f32().collect::<Vec<_>>()
-                        } else {
-                            vec![[1.0, 1.0, 1.0, 1.0]; positions.len()]
-                        };
-
-                        // Collect material ids
-                        let mut material_ids = vec![res_material_index; positions.len()];
-
-                        // Collect indices
-                        let mut indices: Vec<u32>;
-                        {
-                            if let Some(indices_reader) = reader.read_indices() {
-                                indices = indices_reader.into_u32().collect();
-                            } else {
-                                if positions.is_empty() {
-                                    return;
-                                }
-
-                                match prim.mode() {
-                                    gltf::mesh::Mode::Triangles => {
-                                        indices = (0..positions.len() as u32).collect();
-                                    }
-                                    _ => {
-                                        panic!(
-                                            "Primitive mode {:?} not supported yet",
-                                            prim.mode()
-                                        );
-                                    }
-                                }
-                            }
-
-                            if flip_winding_order {
-                                for tri in indices.chunks_exact_mut(3) {
-                                    tri.swap(0, 2);
-                                }
-                            }
-                        }
-
-                        if !tangents_found && uvs_found {
-                            log::trace!(
-                                "Mesh had UVs but no tangents. Calculating the tangents..."
-                            );
-
-                            mikktspace::generate_tangents(&mut TangentCalcContext {
-                                indices: indices.as_slice(),
-                                positions: positions.as_slice(),
-                                normals: normals.as_slice(),
-                                uvs: uvs.as_slice(),
-                                tangents: tangents.as_mut_slice(),
-                            });
-                        }
-
-                        // --------------------------------------------------------
-                        // Write it all to the output
-
-                        {
-                            // log::info!("Loading a mesh with {} indices", indices.len());
-                            let base_index = res.positions.len() as u32;
-                            for i in &mut indices {
-                                *i += base_index;
-                            }
-
-                            res.indices.append(&mut indices);
-                            res.colors.append(&mut colors);
-                            res.material_ids.append(&mut material_ids);
-                        }
-
-                        for v in positions {
-                            let pos = (xform * Vec3::from(v).extend(1.0)).truncate();
-                            res.positions.push(pos.into());
-                        }
-
-                        for v in normals {
-                            let norm = (xform * Vec3::from(v).extend(0.0)).truncate().normalize();
-                            res.normals.push(norm.into());
-                        }
-
-                        for v in tangents {
-                            let v = Vec4::from(v);
-                            let t = (xform * v.truncate().extend(0.0)).truncate().normalize();
-                            res.tangents.push(
-                                t.extend(v.w * if flip_winding_order { -1.0 } else { 1.0 })
-                                    .into(),
-                            );
-                        }
-
-                        res.uvs.append(&mut uvs);
-                    }
+                    append_gltf_mesh(&mut res, mesh, xform, buffers.as_slice(), imgs.as_slice());
                 }
             };
 

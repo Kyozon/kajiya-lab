@@ -11,7 +11,10 @@ use kajiya_simple::*;
 
 use crate::{
     opt::Opt,
-    persisted::{MeshSource, SceneElement, SceneElementTransform, ShouldResetPathTracer as _},
+    persisted::{
+        MeshSource, SceneElement, SceneElementKind, SceneElementTransform, SceneSubInstance,
+        ShouldResetPathTracer as _,
+    },
     scene::SceneDesc,
     sequence::{CameraPlaybackSequence, MemOption, SequenceValue},
     PersistedState,
@@ -61,6 +64,36 @@ enum SequencePlaybackState {
 }
 
 impl RuntimeState {
+    fn restore_scene_element(
+        &mut self,
+        world_renderer: &mut WorldRenderer,
+        elem: &mut SceneElement,
+    ) -> anyhow::Result<()> {
+        elem.runtime_instances.clear();
+
+        match &mut elem.kind {
+            SceneElementKind::Mesh { source } => {
+                let mesh = self.load_mesh(world_renderer, source)?;
+                let instance = world_renderer.add_instance(mesh, elem.transform.affine_transform());
+                elem.runtime_instances.push(instance);
+            }
+            SceneElementKind::GltfScene { instances, .. } => {
+                let root_transform = elem.transform.affine_transform();
+                for sub_instance in instances.iter_mut() {
+                    let mesh = self.load_mesh(world_renderer, &sub_instance.source)?;
+                    let instance = world_renderer.add_instance(
+                        mesh,
+                        root_transform * sub_instance.transform.affine_transform(),
+                    );
+                    sub_instance.instance = instance;
+                    elem.runtime_instances.push(instance);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn new(
         persisted: &mut PersistedState,
         world_renderer: &mut WorldRenderer,
@@ -114,14 +147,12 @@ impl RuntimeState {
 
         // Load meshes that the persisted scene was referring to
         persisted.scene.elements.retain_mut(|elem| {
-            match res.load_mesh(world_renderer, &elem.source) {
-                Ok(mesh) => {
-                    elem.instance =
-                        world_renderer.add_instance(mesh, elem.transform.affine_transform());
+            match res.restore_scene_element(world_renderer, elem) {
+                Ok(()) => {
                     true
                 }
                 Err(err) => {
-                    log::error!("Failed to load mesh {:?}: {:#}", elem.source, err);
+                    log::error!("Failed to restore scene element: {:#}", err);
                     false
                 }
             }
@@ -143,7 +174,9 @@ impl RuntimeState {
         world_renderer: &mut WorldRenderer,
     ) {
         for elem in persisted.scene.elements.drain(..) {
-            world_renderer.remove_instance(elem.instance);
+            for instance in elem.runtime_instances {
+                world_renderer.remove_instance(instance);
+            }
         }
     }
 
@@ -180,9 +213,11 @@ impl RuntimeState {
             let render_instance = world_renderer.add_instance(mesh, transform.affine_transform());
 
             persisted.scene.elements.push(SceneElement {
-                source: MeshSource::File(mesh_path),
-                instance: render_instance,
+                runtime_instances: vec![render_instance],
                 transform,
+                kind: SceneElementKind::Mesh {
+                    source: MeshSource::File(mesh_path),
+                },
             });
         }
 
@@ -407,11 +442,29 @@ impl RuntimeState {
         };
 
         for elem in persisted.scene.elements.iter() {
-            ctx.world_renderer
-                .get_instance_dynamic_parameters_mut(elem.instance)
-                .emissive_multiplier = persisted.light.emissive_multiplier * emissive_toggle_mult;
-            ctx.world_renderer
-                .set_instance_transform(elem.instance, elem.transform.affine_transform());
+            match &elem.kind {
+                SceneElementKind::Mesh { .. } => {
+                    let instance = elem.runtime_instances[0];
+                    ctx.world_renderer
+                        .get_instance_dynamic_parameters_mut(instance)
+                        .emissive_multiplier = persisted.light.emissive_multiplier * emissive_toggle_mult;
+                    ctx.world_renderer
+                        .set_instance_transform(instance, elem.transform.affine_transform());
+                }
+                SceneElementKind::GltfScene { instances, .. } => {
+                    let root_transform = elem.transform.affine_transform();
+                    for sub_instance in instances.iter().zip(elem.runtime_instances.iter().copied()) {
+                        let (sub_instance, runtime_instance) = sub_instance;
+                        ctx.world_renderer
+                            .get_instance_dynamic_parameters_mut(runtime_instance)
+                            .emissive_multiplier = persisted.light.emissive_multiplier * emissive_toggle_mult;
+                        ctx.world_renderer.set_instance_transform(
+                            runtime_instance,
+                            root_transform * sub_instance.transform.affine_transform(),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -656,9 +709,66 @@ impl RuntimeState {
         let inst = world_renderer.add_instance(mesh, transform.affine_transform());
 
         persisted.scene.elements.push(SceneElement {
-            source,
-            instance: inst,
+            runtime_instances: vec![inst],
             transform,
+            kind: SceneElementKind::Mesh { source },
+        });
+
+        Ok(())
+    }
+
+    fn affine_to_scene_transform(transform: Affine3A) -> SceneElementTransform {
+        let (scale, rotation, position) = transform.to_scale_rotation_translation();
+        let (yaw, pitch, roll) = rotation.to_euler(EulerRot::YXZ);
+
+        SceneElementTransform {
+            position,
+            rotation_euler_degrees: Vec3::new(
+                pitch.to_degrees(),
+                yaw.to_degrees(),
+                roll.to_degrees(),
+            ),
+            scale,
+        }
+    }
+
+    pub(crate) fn add_gltf_scene_instances(
+        &mut self,
+        persisted: &mut PersistedState,
+        world_renderer: &mut WorldRenderer,
+        path: PathBuf,
+    ) -> anyhow::Result<()> {
+        let scene_source = path.clone();
+        let instances = kajiya_asset_pipe::process_gltf_scene_asset(
+            kajiya_asset_pipe::MeshAssetProcessParams {
+                path,
+                output_name: String::new(),
+                scale: 1.0,
+            },
+        )?;
+
+        let mut sub_instances = Vec::with_capacity(instances.len());
+        let mut runtime_instances = Vec::with_capacity(instances.len());
+        for scene_instance in instances {
+            let mesh_source = MeshSource::Cache(scene_instance.mesh_path.clone());
+            let mesh = self.load_mesh(world_renderer, &mesh_source)?;
+            let instance = world_renderer.add_instance(mesh, scene_instance.transform);
+
+            runtime_instances.push(instance);
+            sub_instances.push(SceneSubInstance {
+                source: mesh_source,
+                instance,
+                transform: Self::affine_to_scene_transform(scene_instance.transform),
+            });
+        }
+
+        persisted.scene.elements.push(SceneElement {
+            runtime_instances,
+            transform: SceneElementTransform::IDENTITY,
+            kind: SceneElementKind::GltfScene {
+                source: scene_source,
+                instances: sub_instances,
+            },
         });
 
         Ok(())
@@ -699,12 +809,10 @@ impl RuntimeState {
                             }
                         }
                         "gltf" | "glb" => {
-                            // Mesh
-                            if let Err(err) = self.add_mesh_instance(
+                            if let Err(err) = self.add_gltf_scene_instances(
                                 persisted,
                                 world_renderer,
-                                MeshSource::File(path.clone()),
-                                SceneElementTransform::IDENTITY,
+                                path.clone(),
                             ) {
                                 log::error!("{:#}", err);
                             }

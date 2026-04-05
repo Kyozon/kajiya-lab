@@ -3,6 +3,7 @@ use kajiya::RenderOverrideFlags;
 use kajiya_simple::*;
 
 use crate::{
+    persisted::SceneElementKind,
     runtime::{RuntimeState, MAX_FPS_LIMIT},
     PersistedState,
 };
@@ -172,7 +173,16 @@ impl RuntimeState {
                         ui.dummy([0.0, 10.0]);
 
                         let id_token = ui.push_id(idx as i32);
-                        ui.text(im_str!("{:?}", elem.source));
+                        match &elem.kind {
+                            SceneElementKind::Mesh { source } => {
+                                ui.text(im_str!("{:?}", source));
+                            }
+                            SceneElementKind::GltfScene { source, instances } => {
+                                ui.text(im_str!("glTF scene: {:?}", source));
+                                ui.same_line(0.0);
+                                ui.text(im_str!("({} instances)", instances.len()));
+                            }
+                        }
 
                         {
                             ui.set_next_item_width(200.0);
@@ -242,7 +252,9 @@ impl RuntimeState {
 
                     if let Some(idx) = element_to_remove {
                         let elem = persisted.scene.elements.remove(idx);
-                        ctx.world_renderer.remove_instance(elem.instance);
+                        for instance in elem.runtime_instances {
+                            ctx.world_renderer.remove_instance(instance);
+                        }
                     }
                 }
 

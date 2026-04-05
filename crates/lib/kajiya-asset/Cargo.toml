@@ -14,7 +14,7 @@ byteorder = "1.4"
 bytes = "1.0"
 ddsfile = "0.4"
 glam = "0.22"
-gltf = { version = "1.4.1", features = ["KHR_texture_transform", "KHR_materials_pbrSpecularGlossiness", "KHR_materials_emissive_strength"] }
+gltf = { version = "1.4.1", features = ["extensions", "KHR_texture_transform", "KHR_materials_pbrSpecularGlossiness", "KHR_materials_emissive_strength"] }
 image = { version = "0.23.13", default-features = false, features = ["gif", "jpeg", "ico", "png", "pnm", "tga", "tiff", "webp", "bmp", "hdr", "dxt"] }
 intel_tex_2 = "0.2.0"
 log = "0.4"

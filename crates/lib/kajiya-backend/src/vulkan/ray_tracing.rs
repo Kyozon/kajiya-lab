@@ -520,12 +520,25 @@ impl Device {
             "todo: backing"
         );
 
-        let scratch_buffer = scratch_buffer.buffer.lock();
+        let mut scratch_buffer = scratch_buffer.buffer.lock();
 
-        assert!(
-            memory_requirements.build_scratch_size as usize <= scratch_buffer.desc.size,
-            "todo: scratch"
-        );
+        if memory_requirements.build_scratch_size as usize > scratch_buffer.desc.size {
+            let new_scratch_buffer = self
+                .create_buffer(
+                    super::buffer::BufferDesc::new_gpu_only(
+                        memory_requirements.build_scratch_size as usize,
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    )
+                    .alignment(256),
+                    "Acceleration structure scratch buffer",
+                    None,
+                )
+                .expect("resize acceleration structure scratch buffer");
+
+            let old_scratch_buffer = std::mem::replace(&mut *scratch_buffer, new_scratch_buffer);
+            self.immediate_destroy_buffer(old_scratch_buffer);
+        }
 
         unsafe {
             geometry_info.dst_acceleration_structure = accel.raw;

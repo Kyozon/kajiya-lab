@@ -289,12 +289,32 @@ pub enum MeshSource {
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct SceneElement {
+pub struct SceneSubInstance {
     #[serde(skip)]
     pub instance: InstanceHandle,
 
     pub source: MeshSource,
     pub transform: SceneElementTransform,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub enum SceneElementKind {
+    Mesh {
+        source: MeshSource,
+    },
+    GltfScene {
+        source: PathBuf,
+        instances: Vec<SceneSubInstance>,
+    },
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct SceneElement {
+    #[serde(skip)]
+    pub runtime_instances: Vec<InstanceHandle>,
+
+    pub transform: SceneElementTransform,
+    pub kind: SceneElementKind,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
