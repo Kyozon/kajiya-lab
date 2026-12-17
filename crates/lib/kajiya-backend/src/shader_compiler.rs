@@ -173,7 +173,13 @@ fn compile_generic_shader_hlsl_impl(
         source_text += &s.source;
     }
 
+    let has_clas_define = if std::env::var_os("KAJIYA_DISABLE_CLAS").is_some() {
+        "0"
+    } else {
+        "1"
+    };
     let t0 = std::time::Instant::now();
+    #[cfg(windows)]
     let spirv = hassle_rs::compile_hlsl(
         name,
         &source_text,
@@ -187,11 +193,40 @@ fn compile_generic_shader_hlsl_impl(
             "-Ges",     // strict mode
             "-HV 2021", // HLSL version 2021
         ],
-        &[],
+        &[("KAJIYA_HAS_CLAS_NV", Some(has_clas_define))],
     )
     .map_err(|err| anyhow!("{}", err))?;
 
+    #[cfg(not(windows))]
+    let spirv = compile_dxc(name, &source_text, target_profile, has_clas_define)?;
     log::trace!("dxc took {:?} for {}", t0.elapsed(), name,);
 
     Ok(spirv.into())
+}
+
+// The old COM binding uses a Win32-only ABI. DXC exposes the same SPIR-V
+// compiler as a command-line executable on Linux.
+#[cfg(not(windows))]
+fn compile_dxc(name: &str, source: &str, profile: &str, clas: &str) -> Result<Vec<u8>> {
+    use std::{fs, os::unix::fs::DirBuilderExt, process::Command, sync::atomic::{AtomicU64, Ordering}};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = std::env::temp_dir().join(format!("lithos-dxc-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+    let result = (|| {
+        let input = tmp.join("shader.hlsl");
+        let output = tmp.join("shader.spv");
+        fs::write(&input, source)?;
+        let result = Command::new(std::env::var_os("DXC").unwrap_or_else(|| "dxc".into()))
+            .args(["-T", profile, "-E", "main", "-spirv", "-fspv-target-env=vulkan1.2",
+                   "-WX", "-Ges", "-HV", "2021", "-D"])
+            .arg(format!("KAJIYA_HAS_CLAS_NV={}",clas))
+            .arg("-Fo").arg(&output).arg(&input).output()
+            .with_context(|| format!("DXC required for {name}. Set DXC to the compiler path"))?;
+        if !result.status.success() {
+            bail!("DXC failed for {}: {}", name, String::from_utf8_lossy(&result.stderr));
+        }
+        Ok(fs::read(output)?)
+    })();
+    let _ = fs::remove_dir_all(tmp);
+    result
 }

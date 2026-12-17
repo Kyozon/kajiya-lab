@@ -5,6 +5,7 @@
 #include "inc/pack_unpack.hlsl"
 #include "inc/bindless.hlsl"
 #include "inc/gbuffer.hlsl"
+#include "inc/zion_micro_detail.hlsl"
 
 struct PsIn {
     [[vk::location(0)]] float4 color: TEXCOORD0;
@@ -40,7 +41,7 @@ PsOut main(PsIn ps) {
     Mesh mesh = meshes[push_constants.mesh_index];
     MeshMaterial material = vertices.Load<MeshMaterial>(mesh.mat_data_offset + ps.material_id * sizeof(MeshMaterial));
 
-    const float lod_bias = -0.5;
+    const float lod_bias = -0.5 + frame_constants.render_overrides.tex_lod_bias;
 
     float2 albedo_uv = transform_material_uv(material, ps.uv, 0);
     Texture2D albedo_tex = bindless_textures[NonUniformResourceIndex(material.albedo_map)];
@@ -49,12 +50,23 @@ PsOut main(PsIn ps) {
         discard;
     }
 
-    float3 albedo = albedo_texel.xyz * float4(material.base_color_mult).xyz * ps.color.xyz;
+    float3 albedo = albedo_texel.xyz * float4(material.base_color_mult).xyz * ps.color.xyz * frame_constants.render_overrides.albedo_mult;
 
     float2 spec_uv = transform_material_uv(material, ps.uv, 2);
     Texture2D spec_tex = bindless_textures[NonUniformResourceIndex(material.spec_map)];
     const float4 metalness_roughness = spec_tex.SampleBias(sampler_llr, spec_uv, lod_bias);
     float perceptual_roughness = material.roughness_mult * metalness_roughness.x;
+    if ((material.flags & MESH_MATERIAL_FLAG_VERTEX_ALPHA_ROUGHNESS) != 0u) {
+        perceptual_roughness = saturate(ps.color.a + (perceptual_roughness - 0.89));
+    }
+    if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::RIVER_30C)) {
+        perceptual_roughness = saturate((ps.uv.x * 256.0 - 0.5) / 255.0);
+        albedo = ps.color.rgb * frame_constants.render_overrides.albedo_mult;
+        if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::RIVER_CLAY)) {
+            albedo = float3(.68,.64,.57);
+            perceptual_roughness = .87;
+        }
+    }
     float roughness = clamp(perceptual_roughness_to_roughness(perceptual_roughness), 1e-4, 1.0);
     float metalness = metalness_roughness.y * material.metalness_factor;
 
@@ -86,7 +98,9 @@ PsOut main(PsIn ps) {
                 ts_normal.zy *= -1;
             }
 
-            if (dot(ps.bitangent, ps.bitangent) > 0.0) {
+            if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::ZION_BEDDED)) {
+                normal_os = zion_slab_normal(normalize(normal_os), ts_normal.xy);
+            } else if (dot(ps.bitangent, ps.bitangent) > 0.0) {
                 float3x3 tbn = float3x3(ps.tangent, ps.bitangent, ps.normal);
                 normal_os = mul(ts_normal, tbn);
             }
@@ -97,11 +111,9 @@ PsOut main(PsIn ps) {
     }
 
     // Derive normal from depth
-    float3 geometric_normal_vs; {
-        float3 d1 = ddx(ps.vs_pos);
-        float3 d2 = ddy(ps.vs_pos);
-        geometric_normal_vs = normalize(cross(d2, d1));
-    }
+    float3 d1 = ddx(ps.vs_pos);
+    float3 d2 = ddy(ps.vs_pos);
+    float3 geometric_normal_vs = normalize(cross(d2, d1));
     float3 geometric_normal_ws = direction_view_to_world(geometric_normal_vs);
 
     // Fix invalid normals
@@ -109,8 +121,29 @@ PsOut main(PsIn ps) {
         normal_ws *= -1;
     }
 
+    if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::ZION_BEDDED)
+        && (material.flags & MESH_MATERIAL_FLAG_VERTEX_ALPHA_ROUGHNESS) != 0u) {
+        float3 pos = mul(frame_constants.view_constants.view_to_world, float4(ps.vs_pos, 1.0)).xyz;
+        zion_bedding(pos, max(length(d1),length(d2)),
+            !frame_constants.render_overrides.has_flag(RenderOverrideFlags::NO_NORMAL_MAPS),
+            frame_constants.render_overrides.has_flag(RenderOverrideFlags::ZION_MINERAL),
+            normal_ws, albedo, roughness);
+    }
     if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::FORCE_FACE_NORMALS)) {
         normal_ws = geometric_normal_ws;
+    } else if ((material.flags & MESH_MATERIAL_FLAG_VERTEX_ALPHA_ROUGHNESS) != 0u
+        && !frame_constants.render_overrides.has_flag(RenderOverrideFlags::DISABLE_SUB_MM_DETAIL))
+    {
+        float cone_w = max(length(d1), length(d2));
+        [branch]
+        if (cone_w < 0.075) {
+            float3 cam_ws = mul(frame_constants.view_constants.view_to_world, float4(0.0, 0.0, 0.0, 1.0)).xyz;
+            float3 delta_ws = mul((float3x3)frame_constants.view_constants.view_to_world, ps.vs_pos);
+            int3 cam_m = int3(floor(cam_ws));
+            float3 rel_sum = (cam_ws - float3(cam_m)) + delta_ws;
+            int3 off_m = int3(floor(rel_sum));
+            zion_apply_sub_mm_detail(cam_m + off_m, rel_sum - float3(off_m), cone_w, normal_ws, albedo, roughness);
+        }
     }
 
     float2 emissive_uv = transform_material_uv(material, ps.uv, 3);

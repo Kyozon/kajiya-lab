@@ -51,6 +51,7 @@ struct GpuMesh {
 
     mat_data_offset: u32,
     index_offset: u32,
+    flags: u32,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
@@ -73,9 +74,12 @@ impl Default for InstanceHandle {
     }
 }
 
-const MAX_GPU_MESHES: usize = 1024;
-const VERTEX_BUFFER_CAPACITY: usize = 1024 * 1024 * 1024;
-const TLAS_PREALLOCATE_BYTES: usize = 1024 * 1024 * 32;
+const MAX_GPU_MESHES: usize = 4096;
+pub const STATIC_VERTEX_BUFFER_LIMIT: usize = 3840 * 1024 * 1024;
+pub const DYNAMIC_MEGAGEO_OFFSET: usize = STATIC_VERTEX_BUFFER_LIMIT;
+pub const DYNAMIC_MEGAGEO_CAPACITY: usize = 192 * 1024 * 1024;
+const VERTEX_BUFFER_CAPACITY: usize = STATIC_VERTEX_BUFFER_LIMIT + DYNAMIC_MEGAGEO_CAPACITY;
+const TLAS_PREALLOCATE_BYTES: usize = 1024 * 1024 * 64;
 
 #[derive(Clone, Copy)]
 pub struct InstanceDynamicParameters {
@@ -167,14 +171,21 @@ pub struct WorldRenderer {
     accel_scratch: RayTracingAccelerationScratchBuffer,
 
     bindless_images: Vec<Arc<Image>>,
+    image_asset_cache: HashMap<u64, BindlessImageHandle>,
     next_bindless_image_id: usize,
     next_instance_handle: usize,
     bindless_texture_sizes: Buffer,
 
+    clas_pool: Option<Mutex<ClusterAccelerationPoolNV>>,
+    megageo_staging_buf: Option<Mutex<Buffer>>,
+    megageo_mesh_handle: Option<MeshHandle>,
+    megageo_inst_handle: Option<InstanceHandle>,
+
     image_luts: Vec<ImageLut>,
     frame_idx: u32,
     prev_camera_matrices: Option<CameraMatrices>,
-    pub(crate) temporal_upscale_extent: [u32; 2],
+    pub temporal_upscale_extent: [u32; 2],
+    pub enable_motion_blur: bool,
 
     supersample_offsets: Vec<Vec2>,
 
@@ -208,6 +219,8 @@ pub struct WorldRenderer {
     pub sun_color_multiplier: Vec3,
     pub sky_ambient: Vec3,
 
+    pub tex_lod_bias: f32,
+    pub albedo_mult: f32,
     pub render_overrides: RenderOverrides,
 
     // One for each render mode
@@ -463,11 +476,17 @@ impl WorldRenderer {
             vertex_buffer_written: 0,
             bindless_descriptor_set,
             bindless_images: Default::default(),
+            image_asset_cache: Default::default(),
             image_luts: Default::default(),
 
             next_bindless_image_id: 0,
             next_instance_handle: 0,
             bindless_texture_sizes,
+
+            clas_pool: None,
+            megageo_staging_buf: None,
+            megageo_mesh_handle: None,
+            megageo_inst_handle: None,
 
             rg_debug_hook: None,
             render_mode: RenderMode::Standard,
@@ -492,6 +511,7 @@ impl WorldRenderer {
             use_dlss: true,
 
             temporal_upscale_extent,
+            enable_motion_blur: true,
 
             debug_mode: RenderDebugMode::None,
             debug_shading_mode: if backend.device.ray_tracing_enabled() {
@@ -509,6 +529,8 @@ impl WorldRenderer {
             sun_color_multiplier: Vec3::ONE,
             sky_ambient: Vec3::ZERO,
 
+            tex_lod_bias: 0.0,
+            albedo_mult: 1.0,
             render_overrides: Default::default(),
 
             exposure_state: Default::default(),
@@ -611,25 +633,32 @@ impl WorldRenderer {
         unique_images.sort();
         unique_images.dedup();
 
-        let loaded_images = {
-            let device = self.device.clone();
-            easy_parallel::Parallel::new()
-                .each(unique_images.iter(), |&asset| {
-                    load_gpu_image_asset(device, asset)
-                })
-                .run()
-        };
-        /*let loaded_images = {
-            let device = self.device.clone();
-            unique_images
-                .iter()
-                .map(|&asset| load_gpu_image_asset(device.clone(), asset))
-                .collect::<Vec<_>>()
-        };*/
-        let loaded_images = loaded_images.into_iter().map(|img| self.add_image(img));
+        let missing_images: Vec<AssetRef<GpuImage::Flat>> = unique_images
+            .iter()
+            .copied()
+            .filter(|a| !self.image_asset_cache.contains_key(&a.identity()))
+            .collect();
+
+        if !missing_images.is_empty() {
+            let loaded_images = {
+                let device = self.device.clone();
+                easy_parallel::Parallel::new()
+                    .each(missing_images.iter(), |&asset| {
+                        load_gpu_image_asset(device, asset)
+                    })
+                    .run()
+            };
+            for (asset, img) in missing_images.into_iter().zip(loaded_images) {
+                let handle = self.add_image(img);
+                self.image_asset_cache.insert(asset.identity(), handle);
+            }
+        }
 
         let material_map_to_image: HashMap<AssetRef<GpuImage::Flat>, BindlessImageHandle> =
-            unique_images.into_iter().zip(loaded_images).collect();
+            unique_images
+                .into_iter()
+                .map(|a| (a, self.image_asset_cache[&a.identity()]))
+                .collect();
 
         let mut materials = mesh.materials.as_slice().to_vec();
         {
@@ -654,24 +683,49 @@ impl WorldRenderer {
             }
         }
 
-        let vertex_data_offset = self.vertex_buffer_written as u32;
+        let base_written = self.vertex_buffer_written;
 
         let mut buffer_builder = BufferBuilder::new();
-        let vertex_index_offset =
-            buffer_builder.append(mesh.indices.as_slice()) as u32 + vertex_data_offset;
-        let vertex_core_offset =
-            buffer_builder.append(mesh.verts.as_slice()) as u32 + vertex_data_offset;
-        let vertex_uv_offset =
-            buffer_builder.append(mesh.uvs.as_slice()) as u32 + vertex_data_offset;
-        let vertex_mat_offset =
-            buffer_builder.append(mesh.material_ids.as_slice()) as u32 + vertex_data_offset;
-        let vertex_aux_offset =
-            buffer_builder.append(mesh.colors.as_slice()) as u32 + vertex_data_offset;
-        let vertex_tangent_offset =
-            buffer_builder.append(mesh.tangents.as_slice()) as u32 + vertex_data_offset;
-        let mat_data_offset = buffer_builder.append(materials) as u32 + vertex_data_offset;
+        let append_u32 = |off: u64| -> u32 {
+            let total = base_written + off;
+            assert!(
+                total < u32::MAX as u64,
+                "vertex_buffer offset {total} exceeds u32::MAX"
+            );
+            total as u32
+        };
+        let vertex_index_offset = append_u32(buffer_builder.append(mesh.indices.as_slice()));
+        let vertex_core_offset = append_u32(buffer_builder.append(mesh.verts.as_slice()));
+        let (vertex_uv_offset, mesh_flags) = if !mesh.uvs_packed.is_empty() {
+            (append_u32(buffer_builder.append(mesh.uvs_packed.as_slice())), 1u32)
+        } else {
+            (append_u32(buffer_builder.append(mesh.uvs.as_slice())), 0u32)
+        };
+        let vertex_mat_offset = if mesh.material_ids.is_empty() {
+            0
+        } else {
+            append_u32(buffer_builder.append(mesh.material_ids.as_slice()))
+        };
+        let vertex_aux_offset = if mesh.colors.is_empty() {
+            0
+        } else {
+            append_u32(buffer_builder.append(mesh.colors.as_slice()))
+        };
+        let vertex_tangent_offset = if mesh.tangents.is_empty() {
+            0
+        } else {
+            append_u32(buffer_builder.append(mesh.tangents.as_slice()))
+        };
+        let mat_data_offset = append_u32(buffer_builder.append(materials));
 
         let total_buffer_size = buffer_builder.current_offset();
+        assert!(
+            base_written + total_buffer_size <= STATIC_VERTEX_BUFFER_LIMIT as u64,
+            "static vertex_buffer overflow: {} + {} > {}",
+            base_written,
+            total_buffer_size,
+            STATIC_VERTEX_BUFFER_LIMIT
+        );
         let mut vertex_buffer = self.vertex_buffer.lock();
         buffer_builder
             .upload(
@@ -731,6 +785,7 @@ impl WorldRenderer {
             vertex_tangent_offset,
             mat_data_offset,
             index_offset: vertex_index_offset,
+            flags: mesh_flags,
         };
 
         self.meshes.push(UploadedTriMesh {
@@ -773,6 +828,414 @@ impl WorldRenderer {
         });
 
         MeshHandle(mesh_idx)
+    }
+
+    /// Uploads a single `PackedTriMesh::Flat`'s vertex streams + textures ONCE into `vertex_buffer`,
+    /// while partitioning its triangles into `sector_ranges` (`(tri_start, tri_count, max_vertex)`)
+    /// with batched hardware BLASes and zero duplicated vertex or texture memory.
+    pub fn add_mesh_sectored(
+        &mut self,
+        mesh: &'static PackedTriMesh::Flat,
+        reordered_indices: &'static [u32],
+        sector_ranges: &[(u32, u32, u32)],
+        opts: AddMeshOptions,
+    ) -> (Vec<MeshHandle>, u32) {
+        assert!(
+            self.meshes.len() + sector_ranges.len() < MAX_GPU_MESHES,
+            "sector count {} exceeds MAX_GPU_MESHES {}",
+            self.meshes.len() + sector_ranges.len(),
+            MAX_GPU_MESHES
+        );
+
+        let mut unique_images: Vec<AssetRef<GpuImage::Flat>> = mesh.maps.as_slice().to_vec();
+        unique_images.sort();
+        unique_images.dedup();
+
+        let missing_images: Vec<AssetRef<GpuImage::Flat>> = unique_images
+            .iter()
+            .copied()
+            .filter(|a| !self.image_asset_cache.contains_key(&a.identity()))
+            .collect();
+
+        if !missing_images.is_empty() {
+            let loaded_images = {
+                let device = self.device.clone();
+                easy_parallel::Parallel::new()
+                    .each(missing_images.iter(), |&asset| {
+                        load_gpu_image_asset(device, asset)
+                    })
+                    .run()
+            };
+            for (asset, img) in missing_images.into_iter().zip(loaded_images) {
+                let handle = self.add_image(img);
+                self.image_asset_cache.insert(asset.identity(), handle);
+            }
+        }
+
+        let material_map_to_image: HashMap<AssetRef<GpuImage::Flat>, BindlessImageHandle> =
+            unique_images
+                .into_iter()
+                .map(|a| (a, self.image_asset_cache[&a.identity()]))
+                .collect();
+
+        let mut materials = mesh.materials.as_slice().to_vec();
+        {
+            let mesh_map_gpu_ids: Vec<BindlessImageHandle> = mesh
+                .maps
+                .as_slice()
+                .iter()
+                .map(|map| material_map_to_image[map])
+                .collect();
+            for mat in &mut materials {
+                for m in &mut mat.maps {
+                    *m = mesh_map_gpu_ids[*m as usize].0;
+                }
+            }
+        }
+        if opts.use_lights {
+            for mat in materials.iter_mut() {
+                mat.flags |= MeshMaterialFlags::MESH_MATERIAL_FLAG_EMISSIVE_USED_AS_LIGHT;
+            }
+        }
+
+        let base_written = (self.vertex_buffer_written + 15) & !15;
+        self.vertex_buffer_written = base_written;
+
+        let mut buffer_builder = BufferBuilder::new();
+        let append_u32 = |off: u64| -> u32 {
+            let total = base_written + off;
+            assert!(
+                total < u32::MAX as u64,
+                "vertex_buffer offset {total} exceeds u32::MAX"
+            );
+            total as u32
+        };
+
+        let base_index_offset = append_u32(buffer_builder.append(reordered_indices));
+        let vertex_core_offset = append_u32(buffer_builder.append(mesh.verts.as_slice()));
+        let (vertex_uv_offset, mesh_flags) = if !mesh.uvs_packed.is_empty() {
+            (append_u32(buffer_builder.append(mesh.uvs_packed.as_slice())), 1u32)
+        } else {
+            (append_u32(buffer_builder.append(mesh.uvs.as_slice())), 0u32)
+        };
+        let vertex_mat_offset = if mesh.material_ids.is_empty() || materials.len() <= 1 {
+            0
+        } else {
+            append_u32(buffer_builder.append(mesh.material_ids.as_slice()))
+        };
+        let vertex_aux_offset = if mesh.colors.is_empty() {
+            0
+        } else {
+            append_u32(buffer_builder.append(mesh.colors.as_slice()))
+        };
+        let vertex_tangent_offset = if mesh.tangents.is_empty() {
+            0
+        } else {
+            append_u32(buffer_builder.append(mesh.tangents.as_slice()))
+        };
+        let mat_data_offset = append_u32(buffer_builder.append(materials));
+
+        let total_buffer_size = buffer_builder.current_offset();
+        assert!(
+            base_written + total_buffer_size <= STATIC_VERTEX_BUFFER_LIMIT as u64,
+            "static vertex_buffer overflow: {} + {} > {}",
+            base_written,
+            total_buffer_size,
+            STATIC_VERTEX_BUFFER_LIMIT
+        );
+
+        let base_da = {
+            let mut vertex_buffer = self.vertex_buffer.lock();
+            buffer_builder
+                .upload(
+                    self.device.as_ref(),
+                    Arc::get_mut(&mut *vertex_buffer).expect("refs may not be retained"),
+                    self.vertex_buffer_written,
+                )
+                .map_err(|err| self.device.report_error(err))
+                .unwrap();
+            self.vertex_buffer_written += total_buffer_size;
+            vertex_buffer.device_address(&self.device)
+        };
+
+        if self.device.ray_tracing_enabled() {
+            let vertex_buffer_da = base_da + vertex_core_offset as u64;
+            let blas_descs: Vec<RayTracingBottomAccelerationDesc> = sector_ranges
+                .iter()
+                .map(|&(tri_start, tri_count, max_vertex)| {
+                    let sec_idx_offset = base_index_offset as u64 + (tri_start as u64) * 12;
+                    RayTracingBottomAccelerationDesc {
+                        geometries: vec![RayTracingGeometryDesc {
+                            geometry_type: RayTracingGeometryType::Triangle,
+                            vertex_buffer: vertex_buffer_da,
+                            index_buffer: base_da + sec_idx_offset,
+                            vertex_format: vk::Format::R32G32B32_SFLOAT,
+                            vertex_stride: size_of::<PackedVertex>(),
+                            parts: vec![RayTracingGeometryPart {
+                                index_count: (tri_count as usize) * 3,
+                                index_offset: 0,
+                                max_vertex,
+                            }],
+                        }],
+                    }
+                })
+                .collect();
+            let built_blases = self
+                .device
+                .create_ray_tracing_bottom_accelerations_batched(&blas_descs)
+                .expect("batched sector blas");
+            for b in built_blases {
+                self.mesh_blas.push(Arc::new(b));
+            }
+        }
+
+        let mesh_buffer_dst = unsafe {
+            let mut mesh_buffer = self.mesh_buffer.lock();
+            let mesh_buffer = Arc::get_mut(&mut *mesh_buffer).expect("refs may not be retained");
+            let mesh_buffer_dst =
+                mesh_buffer.allocation.mapped_ptr().unwrap().as_ptr() as *mut GpuMesh;
+            std::slice::from_raw_parts_mut(mesh_buffer_dst, MAX_GPU_MESHES)
+        };
+
+        let mut handles = Vec::with_capacity(sector_ranges.len());
+        for &(tri_start, tri_count, _) in sector_ranges {
+            let mesh_idx = self.meshes.len();
+            let sec_index_offset = base_index_offset + tri_start * 12;
+            mesh_buffer_dst[mesh_idx] = GpuMesh {
+                vertex_core_offset,
+                vertex_uv_offset,
+                vertex_mat_offset,
+                vertex_aux_offset,
+                vertex_tangent_offset,
+                mat_data_offset,
+                index_offset: sec_index_offset,
+                flags: mesh_flags,
+            };
+            self.meshes.push(UploadedTriMesh {
+                index_buffer_offset: sec_index_offset as u64,
+                index_count: tri_count * 3,
+            });
+            self.mesh_lights.push(MeshLightSet { lights: Vec::new() });
+            handles.push(MeshHandle(mesh_idx));
+        }
+
+        (handles, mat_data_offset)
+    }
+
+    pub fn has_clas_nv(&self) -> bool {
+        self.device.clas_ext.is_some()
+    }
+
+    pub fn ensure_dynamic_megageo_slot(&mut self) -> anyhow::Result<(MeshHandle, InstanceHandle)> {
+        if let (Some(mh), Some(ih)) = (self.megageo_mesh_handle, self.megageo_inst_handle) {
+            return Ok((mh, ih));
+        }
+        const MAX_CLUSTERS: u32 = 16_384;
+        const STAGING_CAP: usize = 64 * 1024 * 1024;
+        let pool = self
+            .device
+            .create_cluster_acceleration_pool_nv(MAX_CLUSTERS)?
+            .ok_or_else(|| anyhow::anyhow!("VK_NV_cluster_acceleration_structure not available"))?;
+        let slot = pool.blas_address_slot.clone();
+        let dyn_blas = self.device.create_dynamic_blas_handle(slot)?;
+
+        let staging = self.device.create_buffer(
+            BufferDesc::new_cpu_to_gpu(STAGING_CAP, vk::BufferUsageFlags::TRANSFER_SRC),
+            "Dynamic MegaGeo staging buffer",
+            None,
+        )?;
+
+        let mesh_idx = self.meshes.len();
+        assert!(mesh_idx < MAX_GPU_MESHES);
+        self.mesh_blas.push(Arc::new(dyn_blas));
+        self.meshes.push(UploadedTriMesh {
+            index_buffer_offset: DYNAMIC_MEGAGEO_OFFSET as u64,
+            index_count: 0,
+        });
+        self.mesh_lights.push(MeshLightSet { lights: Vec::new() });
+
+        let mh = MeshHandle(mesh_idx);
+        let hidden_tf = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(0.0001),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, -10000.0, 0.0),
+        );
+        let ih = self.add_instance(mh, hidden_tf);
+
+        self.clas_pool = Some(Mutex::new(pool));
+        self.megageo_staging_buf = Some(Mutex::new(staging));
+        self.megageo_mesh_handle = Some(mh);
+        self.megageo_inst_handle = Some(ih);
+        Ok((mh, ih))
+    }
+
+    pub fn hide_dynamic_megageo(&mut self) {
+        if let Some(ref pool) = self.clas_pool {
+            pool.lock()
+                .blas_address_slot
+                .store(0, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(mh) = self.megageo_mesh_handle {
+            self.meshes[mh.0].index_count = 0;
+        }
+        if let Some(ih) = self.megageo_inst_handle {
+            let hidden_tf = Affine3A::from_scale_rotation_translation(
+                Vec3::splat(0.0001),
+                glam::Quat::IDENTITY,
+                Vec3::new(0.0, -10000.0, 0.0),
+            );
+            self.set_instance_transform(ih, hidden_tf);
+        }
+    }
+
+    /// Uploads dynamic micropolygon streams into the reserved `DYNAMIC_MEGAGEO_OFFSET` ring slot
+    /// and builds the hardware `VK_NV_cluster_acceleration_structure` CLAS + Cluster BLAS in a
+    /// single setup command buffer submission (zero per-frame allocations or leaks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_dynamic_megageo_clas(
+        &mut self,
+        indices_padded_64: &[u32],
+        verts: &[PackedVertex],
+        uvs_f32: &[[f32; 2]],
+        colors_rgba8: &[u32],
+        mat_data_offset: u32,
+        clusters: &[ClasClusterSliceDesc],
+        local_indices_u8: &[u8],
+    ) -> anyhow::Result<u64> {
+        let (mh, ih) = self.ensure_dynamic_megageo_slot()?;
+        if clusters.is_empty() || verts.is_empty() || indices_padded_64.is_empty() {
+            self.hide_dynamic_megageo();
+            return Ok(0);
+        }
+
+        let align16 = |x: usize| (x + 15) & !15;
+        let idx_bytes = indices_padded_64.len() * 4;
+        let vert_bytes = verts.len() * size_of::<PackedVertex>();
+        let uv_bytes = uvs_f32.len() * 8;
+        let col_bytes = colors_rgba8.len() * 4;
+
+        let off_idx = 0usize;
+        let off_vert = align16(off_idx + idx_bytes);
+        let off_uv = align16(off_vert + vert_bytes);
+        let off_col = align16(off_uv + uv_bytes);
+        let total_bytes = align16(off_col + col_bytes);
+
+        let mut staging_guard = self.megageo_staging_buf.as_ref().unwrap().lock();
+        if total_bytes > staging_guard.desc.size {
+            anyhow::bail!(
+                "Dynamic MegaGeo payload {} bytes exceeds staging capacity {} bytes",
+                total_bytes,
+                staging_guard.desc.size
+            );
+        }
+        assert!(total_bytes <= DYNAMIC_MEGAGEO_CAPACITY);
+
+        unsafe {
+            let dst = staging_guard.allocation.mapped_slice_mut().unwrap();
+            std::ptr::copy_nonoverlapping(
+                indices_padded_64.as_ptr() as *const u8,
+                dst.as_mut_ptr().add(off_idx),
+                idx_bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                verts.as_ptr() as *const u8,
+                dst.as_mut_ptr().add(off_vert),
+                vert_bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                uvs_f32.as_ptr() as *const u8,
+                dst.as_mut_ptr().add(off_uv),
+                uv_bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                colors_rgba8.as_ptr() as *const u8,
+                dst.as_mut_ptr().add(off_col),
+                col_bytes,
+            );
+        }
+
+        let base_dyn = DYNAMIC_MEGAGEO_OFFSET as u32;
+        let vertex_index_offset = base_dyn + off_idx as u32;
+        let vertex_core_offset = base_dyn + off_vert as u32;
+        let vertex_uv_offset = base_dyn + off_uv as u32;
+        let vertex_aux_offset = base_dyn + off_col as u32;
+
+        let (vb_raw, vb_base_da) = {
+            let vb = self.vertex_buffer.lock();
+            (vb.raw, vb.device_address(&self.device))
+        };
+        let staging_raw = staging_guard.raw;
+
+        let mut pool_guard = self.clas_pool.as_ref().unwrap().lock();
+        let blas_addr = unsafe {
+            self.device.with_setup_cb(|cb| {
+                self.device.raw.cmd_copy_buffer(
+                    cb,
+                    staging_raw,
+                    vb_raw,
+                    &[vk::BufferCopy::builder()
+                        .src_offset(0)
+                        .dst_offset(DYNAMIC_MEGAGEO_OFFSET as u64)
+                        .size(total_bytes as u64)
+                        .build()],
+                );
+                self.device.raw.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR
+                        | vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR
+                        | vk::PipelineStageFlags::VERTEX_INPUT
+                        | vk::PipelineStageFlags::VERTEX_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::builder()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR
+                                | vk::AccessFlags::SHADER_READ
+                                | vk::AccessFlags::INDEX_READ,
+                        )
+                        .build()],
+                    &[],
+                    &[],
+                );
+                pool_guard.record_build(
+                    &self.device,
+                    cb,
+                    vb_base_da + vertex_core_offset as u64,
+                    size_of::<PackedVertex>() as u16,
+                    clusters,
+                    local_indices_u8,
+                );
+            })?;
+            pool_guard.commit_built_blas_address()
+        };
+        drop(pool_guard);
+        drop(staging_guard);
+
+        unsafe {
+            let mut mesh_buffer = self.mesh_buffer.lock();
+            let mesh_buffer = Arc::get_mut(&mut *mesh_buffer).expect("refs may not be retained");
+            let mesh_buffer_dst =
+                mesh_buffer.allocation.mapped_ptr().unwrap().as_ptr() as *mut GpuMesh;
+            let slice = std::slice::from_raw_parts_mut(mesh_buffer_dst, MAX_GPU_MESHES);
+            slice[mh.0] = GpuMesh {
+                vertex_core_offset,
+                vertex_uv_offset,
+                vertex_mat_offset: 0,
+                vertex_aux_offset,
+                vertex_tangent_offset: 0,
+                mat_data_offset,
+                index_offset: vertex_index_offset,
+                flags: 0, // f32x2 UVs
+            };
+        }
+
+        self.meshes[mh.0] = UploadedTriMesh {
+            index_buffer_offset: vertex_index_offset as u64,
+            index_count: indices_padded_64.len() as u32,
+        };
+        self.set_instance_transform(ih, Affine3A::IDENTITY);
+        Ok(blas_addr)
     }
 
     pub fn add_instance(&mut self, mesh: MeshHandle, transform: Affine3A) -> InstanceHandle {
@@ -1086,7 +1549,11 @@ impl WorldRenderer {
             pre_exposure_delta: self.exposure_state().pre_mult_delta,
             pad0: 0.0,
 
-            render_overrides: self.render_overrides,
+            render_overrides: RenderOverrides {
+                tex_lod_bias: self.tex_lod_bias,
+                albedo_mult: self.albedo_mult,
+                ..self.render_overrides
+            },
 
             ircache_grid_center: self.ircache.grid_center().extend(1.0),
             ircache_cascades,

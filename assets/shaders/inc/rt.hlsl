@@ -7,12 +7,14 @@
 
 struct GbufferRayPayload {
     GbufferDataPacked gbuffer_packed;
+    uint geometric_normal;
     float t;
     RayCone ray_cone;
     uint path_length;
 
     static GbufferRayPayload new_miss() {
         GbufferRayPayload res;
+        res.geometric_normal = 0;
         res.t = FLT_MAX;
         res.ray_cone = RayCone::from_spread_angle(0.0);
         res.path_length = 0;
@@ -71,6 +73,7 @@ bool rt_is_shadowed(
 
 struct GbufferPathVertex {
     bool is_hit;
+    uint geometric_normal;
     GbufferDataPacked gbuffer_packed;
     float3 position;
     float ray_t;
@@ -124,6 +127,7 @@ struct GbufferRaytrace {
         if (payload.is_hit()) {
             GbufferPathVertex res;
             res.is_hit = true;
+            res.geometric_normal = payload.geometric_normal;
             res.position = ray.Origin + ray.Direction * payload.t;
             res.gbuffer_packed = payload.gbuffer_packed;
             res.ray_t = payload.t;

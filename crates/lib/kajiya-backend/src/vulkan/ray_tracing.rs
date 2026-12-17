@@ -65,6 +65,7 @@ pub struct RayTracingShaderTableDesc {
 
 pub struct RayTracingAcceleration {
     pub raw: vk::AccelerationStructureKHR,
+    pub dynamic_address: Option<Arc<std::sync::atomic::AtomicU64>>,
     backing_buffer: super::buffer::Buffer,
 }
 
@@ -73,9 +74,199 @@ pub struct RayTracingAccelerationScratchBuffer {
     buffer: Arc<Mutex<super::buffer::Buffer>>,
 }
 
-const RT_TLAS_SCRATCH_BUFFER_SIZE: usize = 256 * 1024;
+const RT_TLAS_SCRATCH_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+
+// =============================================================================
+// VK_NV_cluster_acceleration_structure (NVIDIA RTX Mega Geometry) FFI & Pool
+// =============================================================================
+
+pub const VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV: u32 = 1;
+pub const VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV: u32 = 2;
+pub const VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV: u32 = 0;
+pub const VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV: u32 = 0x0000_0004;
+pub const VK_CLUSTER_ACCELERATION_STRUCTURE_INDEX_FORMAT_8BIT_NV: u32 = 0x0000_0001;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkClusterAccelerationStructureClustersBottomLevelInputNV {
+    pub s_type: vk::StructureType,
+    pub p_next: *const std::ffi::c_void,
+    pub max_total_cluster_count: u32,
+    pub max_cluster_count_per_acceleration_structure: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkClusterAccelerationStructureTriangleClusterInputNV {
+    pub s_type: vk::StructureType,
+    pub p_next: *const std::ffi::c_void,
+    pub vertex_format: vk::Format,
+    pub max_geometry_index_value: u32,
+    pub max_cluster_unique_geometry_count: u32,
+    pub max_cluster_triangle_count: u32,
+    pub max_cluster_vertex_count: u32,
+    pub max_total_triangle_count: u32,
+    pub max_total_vertex_count: u32,
+    pub min_position_truncate_bit_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union VkClusterAccelerationStructureOpInputNV {
+    pub p_clusters_bottom_level: *const VkClusterAccelerationStructureClustersBottomLevelInputNV,
+    pub p_triangle_clusters: *const VkClusterAccelerationStructureTriangleClusterInputNV,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkClusterAccelerationStructureInputInfoNV {
+    pub s_type: vk::StructureType,
+    pub p_next: *const std::ffi::c_void,
+    pub max_acceleration_structure_count: u32,
+    pub flags: vk::BuildAccelerationStructureFlagsKHR,
+    pub op_type: u32,
+    pub op_mode: u32,
+    pub op_input: VkClusterAccelerationStructureOpInputNV,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkClusterAccelerationStructureCommandsInfoNV {
+    pub s_type: vk::StructureType,
+    pub p_next: *const std::ffi::c_void,
+    pub input: VkClusterAccelerationStructureInputInfoNV,
+    pub dst_implicit_data: vk::DeviceAddress,
+    pub scratch_data: vk::DeviceAddress,
+    pub dst_addresses_array: vk::StridedDeviceAddressRegionKHR,
+    pub dst_sizes_array: vk::StridedDeviceAddressRegionKHR,
+    pub src_infos_array: vk::StridedDeviceAddressRegionKHR,
+    pub src_infos_count: vk::DeviceAddress,
+    pub address_resolution_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV {
+    pub cluster_references_count: u32,
+    pub cluster_references_stride: u32,
+    pub cluster_references: vk::DeviceAddress,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkClusterAccelerationStructureBuildTriangleClusterInfoNV {
+    pub cluster_id: u32,
+    pub cluster_flags: u32,
+    pub counts_and_types: u32,
+    pub base_geometry_index_and_flags: u32,
+    pub index_buffer_stride: u16,
+    pub vertex_buffer_stride: u16,
+    pub geometry_index_and_flags_buffer_stride: u16,
+    pub opacity_micromap_index_buffer_stride: u16,
+    pub index_buffer: vk::DeviceAddress,
+    pub vertex_buffer: vk::DeviceAddress,
+    pub geometry_index_and_flags_buffer: vk::DeviceAddress,
+    pub opacity_micromap_array: vk::DeviceAddress,
+    pub opacity_micromap_index_buffer: vk::DeviceAddress,
+}
+
+impl VkClusterAccelerationStructureBuildTriangleClusterInfoNV {
+    #[inline(always)]
+    pub fn new_u8_opaque(
+        cluster_id: u32,
+        triangle_count: u32,
+        vertex_count: u32,
+        index_buffer: vk::DeviceAddress,
+        vertex_buffer: vk::DeviceAddress,
+        vertex_stride: u16,
+    ) -> Self {
+        debug_assert!(triangle_count >= 1 && triangle_count <= 256);
+        debug_assert!(vertex_count >= 3 && vertex_count <= 256);
+        let counts_and_types = (triangle_count & 0x1ff)
+            | ((vertex_count & 0x1ff) << 9)
+            | (VK_CLUSTER_ACCELERATION_STRUCTURE_INDEX_FORMAT_8BIT_NV << 24);
+        let base_geometry_index_and_flags =
+            VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV << 29;
+        Self {
+            cluster_id,
+            cluster_flags: 0,
+            counts_and_types,
+            base_geometry_index_and_flags,
+            index_buffer_stride: 1,
+            vertex_buffer_stride: vertex_stride,
+            geometry_index_and_flags_buffer_stride: 0,
+            opacity_micromap_index_buffer_stride: 0,
+            index_buffer,
+            vertex_buffer,
+            geometry_index_and_flags_buffer: 0,
+            opacity_micromap_array: 0,
+            opacity_micromap_index_buffer: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkRayTracingPipelineClusterAccelerationStructureCreateInfoNV {
+    pub s_type: vk::StructureType,
+    pub p_next: *const std::ffi::c_void,
+    pub allow_cluster_acceleration_structure: vk::Bool32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VkClusterAccelerationStructureClustersBottomLevelInputNV>() == 24);
+    assert!(std::mem::size_of::<VkClusterAccelerationStructureTriangleClusterInputNV>() == 48);
+    assert!(std::mem::size_of::<VkClusterAccelerationStructureInputInfoNV>() == 40);
+    assert!(std::mem::size_of::<VkClusterAccelerationStructureCommandsInfoNV>() == 160);
+    assert!(
+        std::mem::size_of::<VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV>() == 16
+    );
+    assert!(
+        std::mem::size_of::<VkClusterAccelerationStructureBuildTriangleClusterInfoNV>() == 64
+    );
+    assert!(
+        std::mem::size_of::<VkRayTracingPipelineClusterAccelerationStructureCreateInfoNV>() == 24
+    );
+};
+
+#[derive(Clone, Copy)]
+pub struct ClasClusterSliceDesc {
+    pub triangle_count: u32,
+    pub vertex_count: u32,
+    pub first_vertex: u32,
+}
+
+pub struct ClusterAccelerationPoolNV {
+    pub max_clusters: u32,
+    local_idx_buf: super::buffer::Buffer,
+    src_cluster_infos_buf: super::buffer::Buffer,
+    clas_implicit_buf: super::buffer::Buffer,
+    clas_addrs_buf: super::buffer::Buffer,
+    blas_implicit_buf: super::buffer::Buffer,
+    blas_dst_addr_buf: super::buffer::Buffer,
+    meta_buf: super::buffer::Buffer,
+    scratch_buf: super::buffer::Buffer,
+    pub blas_address_slot: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl Device {
+    // kajiya-lab scratch growth also covers the initial TLAS build.
+    // Drain submitted uses before retiring the old allocation.
+    fn ensure_tlas_scratch(&self, buffer: &mut super::buffer::Buffer, size: usize)
+        -> Result<(), BackendError> {
+        if size > buffer.desc.size {
+            unsafe { self.raw.device_wait_idle()?; }
+            let replacement = self.create_buffer(
+                super::buffer::BufferDesc::new_gpu_only(
+                    size, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                ).alignment(256),
+                "Acceleration structure scratch buffer", None,
+            )?;
+            self.immediate_destroy_buffer(std::mem::replace(buffer, replacement));
+        }
+        Ok(())
+    }
+
     pub fn create_ray_tracing_acceleration_scratch_buffer(
         &self,
     ) -> Result<RayTracingAccelerationScratchBuffer, BackendError> {
@@ -181,13 +372,20 @@ impl Device {
             .instances
             .iter()
             .map(|desc| {
-                let blas_address = unsafe {
-                    self.acceleration_structure_ext
-                        .get_acceleration_structure_device_address(
-                            &ash::vk::AccelerationStructureDeviceAddressInfoKHR::builder()
-                                .acceleration_structure(desc.blas.raw)
-                                .build(),
-                        )
+                let hidden = desc.transformation.translation.y < -5000.0;
+                let blas_address = if hidden {
+                    0
+                } else if let Some(ref dyn_addr) = desc.blas.dynamic_address {
+                    dyn_addr.load(std::sync::atomic::Ordering::Acquire)
+                } else {
+                    unsafe {
+                        self.acceleration_structure_ext
+                            .get_acceleration_structure_device_address(
+                                &ash::vk::AccelerationStructureDeviceAddressInfoKHR::builder()
+                                    .acceleration_structure(desc.blas.raw)
+                                    .build(),
+                            )
+                    }
                 };
 
                 let transform = [
@@ -208,7 +406,7 @@ impl Device {
                 GeometryInstance::new(
                     transform,
                     desc.mesh_index, /* instance id */
-                    0xff,
+                    if blas_address == 0 { 0x00 } else { 0xff },
                     0,
                     /*ash::vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE
                     | */
@@ -322,6 +520,7 @@ impl Device {
 
         let scratch_buffer = if let Some(scratch_buffer) = scratch_buffer {
             scratch_buffer_lock = scratch_buffer.buffer.lock();
+            self.ensure_tlas_scratch(&mut scratch_buffer_lock, memory_requirements.build_scratch_size as usize)?;
             &mut *scratch_buffer_lock
         } else {
             tmp_scratch_buffer = Some(
@@ -391,6 +590,7 @@ impl Device {
 
                 Ok(RayTracingAcceleration {
                     raw: accel_raw,
+                    dynamic_address: None,
                     backing_buffer: accel_buffer,
                 })
             }
@@ -413,13 +613,20 @@ impl Device {
         let instance_buffer_address = dynamic_constants.current_device_address(self);
 
         dynamic_constants.push_from_iter(instances.iter().map(|desc| {
-            let blas_address = unsafe {
-                self.acceleration_structure_ext
-                    .get_acceleration_structure_device_address(
-                        &ash::vk::AccelerationStructureDeviceAddressInfoKHR::builder()
-                            .acceleration_structure(desc.blas.raw)
-                            .build(),
-                    )
+            let hidden = desc.transformation.translation.y < -5000.0;
+            let blas_address = if hidden {
+                0
+            } else if let Some(ref dyn_addr) = desc.blas.dynamic_address {
+                dyn_addr.load(std::sync::atomic::Ordering::Acquire)
+            } else {
+                unsafe {
+                    self.acceleration_structure_ext
+                        .get_acceleration_structure_device_address(
+                            &ash::vk::AccelerationStructureDeviceAddressInfoKHR::builder()
+                                .acceleration_structure(desc.blas.raw)
+                                .build(),
+                        )
+                }
             };
 
             let transform = [
@@ -440,7 +647,7 @@ impl Device {
             GeometryInstance::new(
                 transform,
                 desc.mesh_index, /* instance id */
-                0xff,
+                if blas_address == 0 { 0x00 } else { 0xff },
                 0,
                 /*ash::vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE
                 | */
@@ -521,24 +728,8 @@ impl Device {
         );
 
         let mut scratch_buffer = scratch_buffer.buffer.lock();
-
-        if memory_requirements.build_scratch_size as usize > scratch_buffer.desc.size {
-            let new_scratch_buffer = self
-                .create_buffer(
-                    super::buffer::BufferDesc::new_gpu_only(
-                        memory_requirements.build_scratch_size as usize,
-                        vk::BufferUsageFlags::STORAGE_BUFFER
-                            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                    )
-                    .alignment(256),
-                    "Acceleration structure scratch buffer",
-                    None,
-                )
-                .expect("resize acceleration structure scratch buffer");
-
-            let old_scratch_buffer = std::mem::replace(&mut *scratch_buffer, new_scratch_buffer);
-            self.immediate_destroy_buffer(old_scratch_buffer);
-        }
+        self.ensure_tlas_scratch(&mut scratch_buffer, memory_requirements.build_scratch_size as usize)
+            .expect("resize acceleration structure scratch buffer");
 
         unsafe {
             geometry_info.dst_acceleration_structure = accel.raw;
@@ -721,6 +912,40 @@ impl RayTracingPipelineDesc {
     }
 }
 
+pub(crate) fn sanitize_spirv_for_reflection(code: &[u8]) -> Vec<u8> {
+    if code.len() < 20 || code.len() % 4 != 0 {
+        return code.to_vec();
+    }
+    let mut words: Vec<u32> = code
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        // Map post-SPIR-V-1.5 capabilities (>= 5300, e.g. RayTracingClusterAccelerationStructureNV=5437)
+        // to Capability::Shader (1) solely for rspirv_reflect descriptor-set extraction.
+        if op == 17 && wc == 2 && words[i + 1] >= 5300 {
+            words[i + 1] = 1;
+        }
+        // Map post-SPIR-V-1.5 BuiltIn decorations (>= 5300, e.g. ClusterIDNV=5436)
+        // to BuiltIn::PrimitiveId (7) solely for rspirv_reflect descriptor-set extraction.
+        if op == 71 && wc == 4 && words[i + 2] == 11 && words[i + 3] >= 5300 {
+            words[i + 3] = 7;
+        }
+        i += wc;
+    }
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
 pub fn create_ray_tracing_pipeline(
     device: &Device,
     shaders: &[PipelineShader<Bytes>],
@@ -729,7 +954,8 @@ pub fn create_ray_tracing_pipeline(
     let stage_layouts = shaders
         .iter()
         .map(|desc| {
-            rspirv_reflect::Reflection::new_from_spirv(&desc.code)
+            let clean = sanitize_spirv_for_reflection(&desc.code);
+            rspirv_reflect::Reflection::new_from_spirv(&clean)
                 .unwrap_or_else(|err| panic!("Failed compiling shader {:?}:\n{:?}", desc.desc, err))
                 .get_descriptor_sets()
                 .unwrap()
@@ -880,17 +1106,27 @@ pub fn create_ray_tracing_pipeline(
         assert!(raygen_entry_count > 0);
         assert!(miss_entry_count > 0);
 
+        let clas_pipe_info = VkRayTracingPipelineClusterAccelerationStructureCreateInfoNV {
+            s_type: vk::StructureType::from_raw(1000569007),
+            p_next: std::ptr::null(),
+            allow_cluster_acceleration_structure: vk::TRUE,
+        };
+        let mut pipe_ci = ash::vk::RayTracingPipelineCreateInfoKHR::builder()
+            .stages(&shader_stages)
+            .groups(&shader_groups)
+            .max_pipeline_ray_recursion_depth(desc.max_pipeline_ray_recursion_depth)
+            .layout(pipeline_layout)
+            .build();
+        if device.clas_ext.is_some() {
+            pipe_ci.p_next = &clas_pipe_info as *const _ as *const std::ffi::c_void;
+        }
+
         let pipeline = device
             .ray_tracing_pipeline_ext
             .create_ray_tracing_pipelines(
                 vk::DeferredOperationKHR::null(),
                 vk::PipelineCache::null(),
-                &[ash::vk::RayTracingPipelineCreateInfoKHR::builder()
-                    .stages(&shader_stages)
-                    .groups(&shader_groups)
-                    .max_pipeline_ray_recursion_depth(desc.max_pipeline_ray_recursion_depth) // TODO
-                    .layout(pipeline_layout)
-                    .build()],
+                &[pipe_ci],
                 None,
             )
             .expect("create_ray_tracing_pipelines")[0];
@@ -995,5 +1231,569 @@ impl GeometryInstance {
     fn set_flags(&mut self, flags: ash::vk::GeometryInstanceFlagsKHR) {
         let flags = flags.as_raw();
         self.instance_sbt_offset_and_flags |= flags << 24;
+    }
+}
+
+impl Device {
+    /// Batched static BLAS builder for spatial sector meshes: shares a single temporary
+    /// scratch arena across batches of up to 48 BLASes per command-buffer submission.
+    pub fn create_ray_tracing_bottom_accelerations_batched(
+        &self,
+        descs: &[RayTracingBottomAccelerationDesc],
+    ) -> Result<Vec<RayTracingAcceleration>, BackendError> {
+        let mut results = Vec::with_capacity(descs.len());
+        if descs.is_empty() {
+            return Ok(results);
+        }
+
+        const BATCH_SIZE: usize = 48;
+        let mut max_batch_scratch = 4 * 1024 * 1024usize;
+        let mut sizes_per_desc = Vec::with_capacity(descs.len());
+
+        for desc in descs {
+            let g = &desc.geometries[0];
+            let part = g.parts[0];
+            let prim_count = (part.index_count as u32) / 3;
+            let vk_geom = ash::vk::AccelerationStructureGeometryKHR::builder()
+                .geometry_type(ash::vk::GeometryTypeKHR::TRIANGLES)
+                .geometry(ash::vk::AccelerationStructureGeometryDataKHR {
+                    triangles: ash::vk::AccelerationStructureGeometryTrianglesDataKHR::builder()
+                        .vertex_data(ash::vk::DeviceOrHostAddressConstKHR {
+                            device_address: g.vertex_buffer,
+                        })
+                        .vertex_stride(g.vertex_stride as _)
+                        .max_vertex(part.max_vertex)
+                        .vertex_format(g.vertex_format)
+                        .index_data(ash::vk::DeviceOrHostAddressConstKHR {
+                            device_address: g.index_buffer,
+                        })
+                        .index_type(ash::vk::IndexType::UINT32)
+                        .build(),
+                })
+                .flags(ash::vk::GeometryFlagsKHR::OPAQUE)
+                .build();
+            let geom_info = ash::vk::AccelerationStructureBuildGeometryInfoKHR::builder()
+                .ty(ash::vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                .flags(ash::vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+                .geometries(std::slice::from_ref(&vk_geom))
+                .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                .build();
+            let req = unsafe {
+                self.acceleration_structure_ext
+                    .get_acceleration_structure_build_sizes(
+                        vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                        &geom_info,
+                        &[prim_count],
+                    )
+            };
+            sizes_per_desc.push((
+                req.acceleration_structure_size as usize,
+                ((req.build_scratch_size as usize) + 255) & !255,
+            ));
+        }
+
+        for chunk in sizes_per_desc.chunks(BATCH_SIZE) {
+            let sum_scratch: usize = chunk.iter().map(|&(_, sc)| sc).sum();
+            max_batch_scratch = max_batch_scratch.max(sum_scratch + 4096);
+        }
+
+        let shared_scratch = self.create_buffer(
+            super::buffer::BufferDesc::new_gpu_only(
+                max_batch_scratch,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .alignment(256),
+            "Batched sector BLAS scratch",
+            None,
+        )?;
+        let base_scratch_da = (shared_scratch.device_address(self) + 255) & !255;
+
+        for (chunk_idx, chunk) in descs.chunks(BATCH_SIZE).enumerate() {
+            let base = chunk_idx * BATCH_SIZE;
+            let mut batch_geoms = Vec::with_capacity(chunk.len());
+            let mut batch_ranges = Vec::with_capacity(chunk.len());
+            let mut batch_accels = Vec::with_capacity(chunk.len());
+
+            for (i, desc) in chunk.iter().enumerate() {
+                let (as_size, _) = sizes_per_desc[base + i];
+                let accel_buf = self.create_buffer(
+                    super::buffer::BufferDesc::new_gpu_only(
+                        as_size.max(256),
+                        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+                            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    ),
+                    "Sector BLAS buffer",
+                    None,
+                )?;
+                let accel_info = ash::vk::AccelerationStructureCreateInfoKHR::builder()
+                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                    .buffer(accel_buf.raw)
+                    .size(as_size.max(256) as u64)
+                    .build();
+                let accel_raw = unsafe {
+                    self.acceleration_structure_ext
+                        .create_acceleration_structure(&accel_info, None)?
+                };
+                batch_accels.push(RayTracingAcceleration {
+                    raw: accel_raw,
+                    dynamic_address: None,
+                    backing_buffer: accel_buf,
+                });
+
+                let g = &desc.geometries[0];
+                let part = g.parts[0];
+                let prim_count = (part.index_count as u32) / 3;
+                batch_geoms.push(
+                    ash::vk::AccelerationStructureGeometryKHR::builder()
+                        .geometry_type(ash::vk::GeometryTypeKHR::TRIANGLES)
+                        .geometry(ash::vk::AccelerationStructureGeometryDataKHR {
+                            triangles:
+                                ash::vk::AccelerationStructureGeometryTrianglesDataKHR::builder()
+                                    .vertex_data(ash::vk::DeviceOrHostAddressConstKHR {
+                                        device_address: g.vertex_buffer,
+                                    })
+                                    .vertex_stride(g.vertex_stride as _)
+                                    .max_vertex(part.max_vertex)
+                                    .vertex_format(g.vertex_format)
+                                    .index_data(ash::vk::DeviceOrHostAddressConstKHR {
+                                        device_address: g.index_buffer,
+                                    })
+                                    .index_type(ash::vk::IndexType::UINT32)
+                                    .build(),
+                        })
+                        .flags(ash::vk::GeometryFlagsKHR::OPAQUE)
+                        .build(),
+                );
+                batch_ranges.push([ash::vk::AccelerationStructureBuildRangeInfoKHR::builder()
+                    .primitive_count(prim_count)
+                    .build()]);
+            }
+
+            let mut scratch_cursor = base_scratch_da;
+            let build_infos: Vec<ash::vk::AccelerationStructureBuildGeometryInfoKHR> = batch_geoms
+                .iter()
+                .enumerate()
+                .map(|(i, geom)| {
+                    let (_, sc_sz) = sizes_per_desc[base + i];
+                    let my_scratch = scratch_cursor;
+                    scratch_cursor += sc_sz as u64;
+                    ash::vk::AccelerationStructureBuildGeometryInfoKHR::builder()
+                        .ty(ash::vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                        .flags(ash::vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+                        .geometries(std::slice::from_ref(geom))
+                        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                        .dst_acceleration_structure(batch_accels[i].raw)
+                        .scratch_data(ash::vk::DeviceOrHostAddressKHR {
+                            device_address: my_scratch,
+                        })
+                        .build()
+                })
+                .collect();
+            let range_ptrs: Vec<&[ash::vk::AccelerationStructureBuildRangeInfoKHR]> =
+                batch_ranges.iter().map(|r| r.as_slice()).collect();
+
+            unsafe {
+                self.with_setup_cb(|cb| {
+                    self.acceleration_structure_ext
+                        .cmd_build_acceleration_structures(cb, &build_infos, &range_ptrs);
+                    self.raw.cmd_pipeline_barrier(
+                        cb,
+                        ash::vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+                        ash::vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+                        ash::vk::DependencyFlags::empty(),
+                        &[ash::vk::MemoryBarrier::builder()
+                            .src_access_mask(
+                                ash::vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR
+                                    | ash::vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+                            )
+                            .dst_access_mask(
+                                ash::vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR
+                                    | ash::vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+                            )
+                            .build()],
+                        &[],
+                        &[],
+                    );
+                })?;
+            }
+
+            results.extend(batch_accels);
+        }
+
+        self.immediate_destroy_buffer(shared_scratch);
+        Ok(results)
+    }
+
+    pub fn create_dynamic_blas_handle(
+        &self,
+        slot: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<RayTracingAcceleration, BackendError> {
+        let dummy_buf = self.create_buffer(
+            super::buffer::BufferDesc::new_gpu_only(
+                256,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            ),
+            "Dynamic CLAS handle placeholder",
+            None,
+        )?;
+        Ok(RayTracingAcceleration {
+            raw: vk::AccelerationStructureKHR::null(),
+            dynamic_address: Some(slot),
+            backing_buffer: dummy_buf,
+        })
+    }
+
+    pub fn create_cluster_acceleration_pool_nv(
+        &self,
+        max_clusters: u32,
+    ) -> Result<Option<ClusterAccelerationPoolNV>, BackendError> {
+        let Some(clas_ext) = self.clas_ext else {
+            return Ok(None);
+        };
+        let max_clusters = max_clusters.max(64);
+        let tri_in = VkClusterAccelerationStructureTriangleClusterInputNV {
+            s_type: vk::StructureType::from_raw(1000569003),
+            p_next: std::ptr::null(),
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            max_geometry_index_value: 0,
+            max_cluster_unique_geometry_count: 1,
+            max_cluster_triangle_count: 64,
+            max_cluster_vertex_count: 192,
+            max_total_triangle_count: max_clusters * 64,
+            max_total_vertex_count: max_clusters * 192,
+            min_position_truncate_bit_count: 0,
+        };
+        let in1 = VkClusterAccelerationStructureInputInfoNV {
+            s_type: vk::StructureType::from_raw(1000569005),
+            p_next: std::ptr::null(),
+            max_acceleration_structure_count: max_clusters,
+            flags: vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+            op_type: VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV,
+            op_mode: VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV,
+            op_input: VkClusterAccelerationStructureOpInputNV {
+                p_triangle_clusters: &tri_in,
+            },
+        };
+        let mut sz1 = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe {
+            (clas_ext.get_build_sizes)(self.raw.handle(), &in1, &mut sz1);
+        }
+
+        let blas_in = VkClusterAccelerationStructureClustersBottomLevelInputNV {
+            s_type: vk::StructureType::from_raw(1000569002),
+            p_next: std::ptr::null(),
+            max_total_cluster_count: max_clusters,
+            max_cluster_count_per_acceleration_structure: max_clusters,
+        };
+        let in2 = VkClusterAccelerationStructureInputInfoNV {
+            s_type: vk::StructureType::from_raw(1000569005),
+            p_next: std::ptr::null(),
+            max_acceleration_structure_count: 1,
+            flags: vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+            op_type: VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV,
+            op_mode: VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV,
+            op_input: VkClusterAccelerationStructureOpInputNV {
+                p_clusters_bottom_level: &blas_in,
+            },
+        };
+        let mut sz2 = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe {
+            (clas_ext.get_build_sizes)(self.raw.handle(), &in2, &mut sz2);
+        }
+
+        let input_usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let as_addr_usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+            | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+            | vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+
+        let local_idx_buf = self.create_buffer(
+            super::buffer::BufferDesc::new_cpu_to_gpu((max_clusters as usize) * 192, input_usage),
+            "CLAS u8 local indices",
+            None,
+        )?;
+        let src_cluster_infos_buf = self.create_buffer(
+            super::buffer::BufferDesc::new_cpu_to_gpu(
+                (max_clusters as usize)
+                    * std::mem::size_of::<VkClusterAccelerationStructureBuildTriangleClusterInfoNV>(),
+                input_usage,
+            ),
+            "CLAS triangle cluster build infos",
+            None,
+        )?;
+        let clas_implicit_buf = self.create_buffer(
+            super::buffer::BufferDesc::new_gpu_only(
+                (sz1.acceleration_structure_size as usize) + 4096,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .alignment(clas_ext.properties.cluster_byte_alignment.max(256) as u64),
+            "CLAS implicit cluster storage",
+            None,
+        )?;
+        let clas_addrs_buf = self.create_buffer(
+            super::buffer::BufferDesc::new_gpu_only((max_clusters as usize) * 8 + 256, as_addr_usage),
+            "CLAS cluster addresses",
+            None,
+        )?;
+        let blas_implicit_buf = self.create_buffer(
+            super::buffer::BufferDesc::new_gpu_only(
+                (sz2.acceleration_structure_size as usize) + 4096,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .alignment(clas_ext.properties.cluster_bottom_level_byte_alignment.max(256) as u64),
+            "CLAS cluster BLAS storage",
+            None,
+        )?;
+        let blas_dst_addr_buf = self.create_buffer(
+            super::buffer::BufferDesc::new_gpu_to_cpu(256, as_addr_usage),
+            "CLAS cluster BLAS dst address",
+            None,
+        )?;
+        let meta_buf = self.create_buffer(
+            super::buffer::BufferDesc::new_cpu_to_gpu(256, input_usage),
+            "CLAS indirect counts and BLAS info",
+            None,
+        )?;
+        let scratch_size = sz1.build_scratch_size.max(sz2.build_scratch_size) as usize + 8192;
+        let scratch_buf = self.create_buffer(
+            super::buffer::BufferDesc::new_gpu_only(
+                scratch_size,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .alignment(clas_ext.properties.cluster_scratch_byte_alignment.max(256) as u64),
+            "CLAS build scratch",
+            None,
+        )?;
+
+        Ok(Some(ClusterAccelerationPoolNV {
+            max_clusters,
+            local_idx_buf,
+            src_cluster_infos_buf,
+            clas_implicit_buf,
+            clas_addrs_buf,
+            blas_implicit_buf,
+            blas_dst_addr_buf,
+            meta_buf,
+            scratch_buf,
+            blas_address_slot: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }))
+    }
+}
+
+impl ClusterAccelerationPoolNV {
+    /// Writes CPU cluster build descriptors & local `u8` indices into mapped host-coherent buffers,
+    /// then records both `vkCmdBuildClusterAccelerationStructureIndirectNV` passes (`BUILD_TRIANGLE_CLUSTER_NV`
+    /// -> barrier -> `BUILD_CLUSTERS_BOTTOM_LEVEL_NV`) into `cb`.
+    pub unsafe fn record_build(
+        &mut self,
+        device: &Device,
+        cb: vk::CommandBuffer,
+        base_vertex_da: vk::DeviceAddress,
+        vertex_stride: u16,
+        clusters: &[ClasClusterSliceDesc],
+        local_indices_u8: &[u8],
+    ) {
+        let Some(clas_ext) = device.clas_ext else {
+            self.blas_address_slot
+                .store(0, std::sync::atomic::Ordering::Release);
+            return;
+        };
+        let num_clusters = clusters.len().min(self.max_clusters as usize) as u32;
+        if num_clusters == 0 {
+            self.blas_address_slot
+                .store(0, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        let idx_bytes = (num_clusters as usize) * 192;
+        assert!(local_indices_u8.len() >= idx_bytes);
+        self.local_idx_buf.allocation.mapped_slice_mut().unwrap()[..idx_bytes]
+            .copy_from_slice(&local_indices_u8[..idx_bytes]);
+
+        let local_idx_base_da = self.local_idx_buf.device_address(device);
+        let info_stride =
+            std::mem::size_of::<VkClusterAccelerationStructureBuildTriangleClusterInfoNV>();
+        let infos_dst = std::slice::from_raw_parts_mut(
+            self.src_cluster_infos_buf
+                .allocation
+                .mapped_ptr()
+                .unwrap()
+                .as_ptr() as *mut VkClusterAccelerationStructureBuildTriangleClusterInfoNV,
+            num_clusters as usize,
+        );
+        let mut total_tris = 0u32;
+        let mut total_verts = 0u32;
+        for (c, desc) in clusters[..num_clusters as usize].iter().enumerate() {
+            total_tris += desc.triangle_count;
+            total_verts += desc.vertex_count;
+            infos_dst[c] = VkClusterAccelerationStructureBuildTriangleClusterInfoNV::new_u8_opaque(
+                c as u32,
+                desc.triangle_count,
+                desc.vertex_count,
+                local_idx_base_da + (c as u64) * 192,
+                base_vertex_da + (desc.first_vertex as u64) * (vertex_stride as u64),
+                vertex_stride,
+            );
+        }
+
+        let clas_addrs_da = self.clas_addrs_buf.device_address(device);
+        let meta_slice = self.meta_buf.allocation.mapped_slice_mut().unwrap();
+        let blas_info = VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV {
+            cluster_references_count: num_clusters,
+            cluster_references_stride: 8,
+            cluster_references: clas_addrs_da,
+        };
+        std::ptr::copy_nonoverlapping(
+            &blas_info as *const _ as *const u8,
+            meta_slice.as_mut_ptr(),
+            std::mem::size_of::<VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV>(),
+        );
+        meta_slice[64..68].copy_from_slice(&num_clusters.to_le_bytes());
+        meta_slice[128..132].copy_from_slice(&1u32.to_le_bytes());
+
+        self.blas_dst_addr_buf.allocation.mapped_slice_mut().unwrap()[..8]
+            .copy_from_slice(&0u64.to_le_bytes());
+
+        let cluster_align = (clas_ext.properties.cluster_byte_alignment.max(128) as u64) - 1;
+        let blas_align =
+            (clas_ext.properties.cluster_bottom_level_byte_alignment.max(256) as u64) - 1;
+        let scratch_align =
+            (clas_ext.properties.cluster_scratch_byte_alignment.max(256) as u64) - 1;
+
+        let clas_implicit_da =
+            (self.clas_implicit_buf.device_address(device) + cluster_align) & !cluster_align;
+        let blas_implicit_da =
+            (self.blas_implicit_buf.device_address(device) + blas_align) & !blas_align;
+        let scratch_da = (self.scratch_buf.device_address(device) + scratch_align) & !scratch_align;
+        let meta_da = self.meta_buf.device_address(device);
+
+        let tri_in = VkClusterAccelerationStructureTriangleClusterInputNV {
+            s_type: vk::StructureType::from_raw(1000569003),
+            p_next: std::ptr::null(),
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            max_geometry_index_value: 0,
+            max_cluster_unique_geometry_count: 1,
+            max_cluster_triangle_count: 64,
+            max_cluster_vertex_count: 192,
+            max_total_triangle_count: total_tris.max(1),
+            max_total_vertex_count: total_verts.max(3),
+            min_position_truncate_bit_count: 0,
+        };
+        let cmd1 = VkClusterAccelerationStructureCommandsInfoNV {
+            s_type: vk::StructureType::from_raw(1000569006),
+            p_next: std::ptr::null(),
+            input: VkClusterAccelerationStructureInputInfoNV {
+                s_type: vk::StructureType::from_raw(1000569005),
+                p_next: std::ptr::null(),
+                max_acceleration_structure_count: num_clusters,
+                flags: vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+                op_type: VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV,
+                op_mode: VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV,
+                op_input: VkClusterAccelerationStructureOpInputNV {
+                    p_triangle_clusters: &tri_in,
+                },
+            },
+            dst_implicit_data: clas_implicit_da,
+            scratch_data: scratch_da,
+            dst_addresses_array: vk::StridedDeviceAddressRegionKHR {
+                device_address: clas_addrs_da,
+                stride: 8,
+                size: (num_clusters as u64) * 8,
+            },
+            dst_sizes_array: vk::StridedDeviceAddressRegionKHR::default(),
+            src_infos_array: vk::StridedDeviceAddressRegionKHR {
+                device_address: self.src_cluster_infos_buf.device_address(device),
+                stride: info_stride as u64,
+                size: (num_clusters as u64) * (info_stride as u64),
+            },
+            src_infos_count: meta_da + 64,
+            address_resolution_flags: 0,
+        };
+        (clas_ext.cmd_build_indirect)(cb, &cmd1);
+
+        device.raw.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::builder()
+                .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
+                .dst_access_mask(
+                    vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR
+                        | vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+                )
+                .build()],
+            &[],
+            &[],
+        );
+
+        let blas_in = VkClusterAccelerationStructureClustersBottomLevelInputNV {
+            s_type: vk::StructureType::from_raw(1000569002),
+            p_next: std::ptr::null(),
+            max_total_cluster_count: num_clusters,
+            max_cluster_count_per_acceleration_structure: num_clusters,
+        };
+        let blas_info_stride =
+            std::mem::size_of::<VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV>()
+                as u64;
+        let cmd2 = VkClusterAccelerationStructureCommandsInfoNV {
+            s_type: vk::StructureType::from_raw(1000569006),
+            p_next: std::ptr::null(),
+            input: VkClusterAccelerationStructureInputInfoNV {
+                s_type: vk::StructureType::from_raw(1000569005),
+                p_next: std::ptr::null(),
+                max_acceleration_structure_count: 1,
+                flags: vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+                op_type: VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV,
+                op_mode: VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV,
+                op_input: VkClusterAccelerationStructureOpInputNV {
+                    p_clusters_bottom_level: &blas_in,
+                },
+            },
+            dst_implicit_data: blas_implicit_da,
+            scratch_data: scratch_da,
+            dst_addresses_array: vk::StridedDeviceAddressRegionKHR {
+                device_address: self.blas_dst_addr_buf.device_address(device),
+                stride: 8,
+                size: 8,
+            },
+            dst_sizes_array: vk::StridedDeviceAddressRegionKHR::default(),
+            src_infos_array: vk::StridedDeviceAddressRegionKHR {
+                device_address: meta_da,
+                stride: blas_info_stride,
+                size: blas_info_stride,
+            },
+            src_infos_count: meta_da + 128,
+            address_resolution_flags: 0,
+        };
+        (clas_ext.cmd_build_indirect)(cb, &cmd2);
+
+        device.raw.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR | vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::builder()
+                .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
+                .dst_access_mask(
+                    vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags::HOST_READ,
+                )
+                .build()],
+            &[],
+            &[],
+        );
+    }
+
+    pub fn commit_built_blas_address(&self) -> u64 {
+        let slice = self.blas_dst_addr_buf.allocation.mapped_slice().unwrap();
+        let addr = u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]);
+        self.blas_address_slot
+            .store(addr, std::sync::atomic::Ordering::Release);
+        addr
     }
 }

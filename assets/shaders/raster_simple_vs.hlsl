@@ -39,16 +39,18 @@ VsOut main(uint vid: SV_VertexID, uint instance_index: SV_InstanceID) {
 
     float4 v_color =
         select(mesh.vertex_aux_offset != 0,
-            asfloat(vertices.Load4(vid * sizeof(float4) + mesh.vertex_aux_offset)),
+            unpack_color_rgba8(vertices.Load(vid * sizeof(uint) + mesh.vertex_aux_offset)),
             1.0.xxxx);
 
     float4 v_tangent_packed =
         select(mesh.vertex_tangent_offset != 0,
-            asfloat(vertices.Load4(vid * sizeof(float4) + mesh.vertex_tangent_offset)),
+            unpack_tangent_10_10_10_2(vertices.Load(vid * sizeof(uint) + mesh.vertex_tangent_offset)),
             float4(1, 0, 0, 1));
 
-    float2 uv = asfloat(vertices.Load2(vid * sizeof(float2) + mesh.vertex_uv_offset));
-    uint material_id = vertices.Load(vid * sizeof(uint) + mesh.vertex_mat_offset);
+    float2 uv = (mesh.flags & 1u) != 0u
+        ? unpack_uv_unorm16(vertices.Load(vid * sizeof(uint) + mesh.vertex_uv_offset))
+        : asfloat(vertices.Load2(vid * sizeof(float2) + mesh.vertex_uv_offset));
+    uint material_id = mesh.vertex_mat_offset != 0 ? vertices.Load(vid * sizeof(uint) + mesh.vertex_mat_offset) : 0;
 
     //float3 ws_pos = v.position + float3(push_constants.instance_position);
     float3 ws_pos = mul(instance_transforms_dyn[push_constants.draw_index].current, float4(v.position, 1.0));

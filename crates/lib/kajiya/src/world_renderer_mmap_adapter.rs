@@ -13,4 +13,10 @@ impl WorldRenderer {
             opts,
         ))
     }
+
+    pub fn mmap_baked_mesh(
+        path: impl Into<std::path::PathBuf>,
+    ) -> anyhow::Result<&'static PackedTriMesh::Flat> {
+        Ok(crate::mmap::mmapped_asset::<PackedTriMesh::Flat, _>(path)?)
+    }
 }

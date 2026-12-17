@@ -68,6 +68,8 @@ pub enum MeshMaterialMap {
 pub struct MeshMaterialFlags;
 impl MeshMaterialFlags {
     pub const MESH_MATERIAL_FLAG_EMISSIVE_USED_AS_LIGHT: u32 = 1;
+    /// Per-vertex roughness stored in `colors[..][3]` (RGBA8 alpha, from a sibling `masks.bin`).
+    pub const MESH_MATERIAL_FLAG_VERTEX_ALPHA_ROUGHNESS: u32 = 2;
 }
 
 #[derive(Clone, Copy)]
@@ -116,58 +118,81 @@ fn append_gltf_mesh(
     xform: Mat4,
     buffers: &[bytes::Bytes],
     imgs: &[ImageSource],
+    material_cache: &mut std::collections::HashMap<Option<usize>, u32>,
+    path: &Path,
 ) {
     let flip_winding_order = xform.determinant() < 0.0;
 
     for prim in mesh.primitives() {
         let reader = prim.reader(|buffer| Some(&buffers[buffer.index()]));
 
-        let res_material_index = res.materials.len() as u32;
+        let res_material_index = match material_cache.entry(prim.material().index()) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let idx = res.materials.len() as u32;
+                let (mut maps, mut material) = load_gltf_material(&prim.material(), imgs);
 
-        {
-            let (mut maps, mut material) = load_gltf_material(&prim.material(), imgs);
+                let map_base = res.maps.len() as u32;
+                for id in material.maps.iter_mut() {
+                    *id += map_base;
+                }
 
-            let map_base = res.maps.len() as u32;
-            for id in material.maps.iter_mut() {
-                *id += map_base;
+                res.materials.push(material);
+                res.maps.append(&mut maps);
+                entry.insert(idx);
+                idx
             }
+        };
 
-            res.materials.push(material);
-            res.maps.append(&mut maps);
-        }
-
+        // Collect positions (required)
         let positions = if let Some(iter) = reader.read_positions() {
             iter.collect::<Vec<_>>()
         } else {
             continue;
         };
 
+        // Collect normals (required)
         let normals = if let Some(iter) = reader.read_normals() {
             iter.collect::<Vec<_>>()
         } else {
             continue;
         };
 
-        let (mut tangents, tangents_found) = if let Some(iter) = reader.read_tangents() {
+        // Collect tangents (optional; supports `KHR_mesh_quantization` I8/I16 VEC4).
+        // NOTE: quantized tangents must be handled via the raw accessor below —
+        // this crate's `read_tangents()` panics (or returns `None`) for I16.
+        let tangent_acc = prim.get(&gltf::Semantic::Tangents).filter(|acc| {
+            matches!(
+                acc.data_type(),
+                gltf::accessor::DataType::I16 | gltf::accessor::DataType::I8
+            )
+        });
+        let (mut tangents, tangents_found) = if let Some(acc) = tangent_acc {
+            read_quantized_tangent_accessor(&acc, buffers, positions.len())
+        } else if let Some(iter) = reader.read_tangents() {
             (iter.collect::<Vec<_>>(), true)
         } else {
             (vec![[1.0, 0.0, 0.0, 0.0]; positions.len()], false)
         };
 
+        // Collect uvs (optional)
         let (mut uvs, uvs_found) = if let Some(iter) = reader.read_tex_coords(0) {
             (iter.into_f32().collect::<Vec<_>>(), true)
         } else {
             (vec![[0.0, 0.0]; positions.len()], false)
         };
 
+        // Collect colors (optional)
         let mut colors = if let Some(iter) = reader.read_colors(0) {
             iter.into_rgba_f32().collect::<Vec<_>>()
         } else {
             vec![[1.0, 1.0, 1.0, 1.0]; positions.len()]
         };
 
+        // Collect material ids
         let mut material_ids = vec![res_material_index; positions.len()];
 
+        // Collect indices
         let mut indices: Vec<u32>;
         {
             if let Some(indices_reader) = reader.read_indices() {
@@ -194,7 +219,9 @@ fn append_gltf_mesh(
             }
         }
 
-        if !tangents_found && uvs_found {
+        // 30C's UV is a 1D roughness lookup, with no tangent-space map.
+        let ramp = path.file_name().and_then(|s| s.to_str()) == Some("Zion_30C_River.glb");
+        if !tangents_found && uvs_found && !ramp {
             log::trace!("Mesh had UVs but no tangents. Calculating the tangents...");
 
             mikktspace::generate_tangents(&mut TangentCalcContext {
@@ -206,14 +233,20 @@ fn append_gltf_mesh(
             });
         }
 
-        let base_index = res.positions.len() as u32;
-        for index in &mut indices {
-            *index += base_index;
-        }
+        // --------------------------------------------------------
+        // Write it all to the output
 
-        res.indices.append(&mut indices);
-        res.colors.append(&mut colors);
-        res.material_ids.append(&mut material_ids);
+        {
+            // log::info!("Loading a mesh with {} indices", indices.len());
+            let base_index = res.positions.len() as u32;
+            for i in &mut indices {
+                *i += base_index;
+            }
+
+            res.indices.append(&mut indices);
+            res.colors.append(&mut colors);
+            res.material_ids.append(&mut material_ids);
+        }
 
         for v in positions {
             let pos = (xform * Vec3::from(v).extend(1.0)).truncate();
@@ -242,9 +275,18 @@ fn load_gltf_mesh(
     mesh: gltf::Mesh,
     buffers: &[bytes::Bytes],
     imgs: &[ImageSource],
+    path: &Path,
 ) -> TriangleMesh {
     let mut res = TriangleMesh::default();
-    append_gltf_mesh(&mut res, mesh, Mat4::IDENTITY, buffers, imgs);
+    append_gltf_mesh(
+        &mut res,
+        mesh,
+        Mat4::IDENTITY,
+        buffers,
+        imgs,
+        &mut Default::default(),
+        path,
+    );
     res
 }
 
@@ -258,6 +300,11 @@ fn read_accessor_vec3(
         .nth(accessor_index)
         .with_context(|| format!("Invalid glTF accessor {}", accessor_index))?;
 
+    anyhow::ensure!(
+        accessor.dimensions() == gltf::accessor::Dimensions::Vec3
+            && accessor.data_type() == gltf::accessor::DataType::F32,
+        "Expected VEC3 float instance attribute"
+    );
     gltf::accessor::Iter::<[f32; 3]>::new(accessor, |buffer| Some(&buffers[buffer.index()]))
         .map(|iter| iter.collect::<Vec<_>>())
         .with_context(|| format!("Accessor {} is not a vec3 float accessor", accessor_index))
@@ -273,9 +320,57 @@ fn read_accessor_vec4(
         .nth(accessor_index)
         .with_context(|| format!("Invalid glTF accessor {}", accessor_index))?;
 
-    gltf::accessor::Iter::<[f32; 4]>::new(accessor, |buffer| Some(&buffers[buffer.index()]))
-        .map(|iter| iter.collect::<Vec<_>>())
-        .with_context(|| format!("Accessor {} is not a vec4 float accessor", accessor_index))
+    anyhow::ensure!(
+        accessor.dimensions() == gltf::accessor::Dimensions::Vec4,
+        "Expected VEC4 instance rotation"
+    );
+    // glTF allows normalized signed integer quaternions as well as float.
+    use gltf::accessor::{DataType, Iter};
+    let read = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(|b| b.as_ref());
+    let values = match accessor.data_type() {
+        DataType::F32 => Iter::<[f32; 4]>::new(accessor, read).map(|it| it.collect()),
+        DataType::I16 if accessor.normalized() => Iter::<[i16; 4]>::new(accessor, read).map(|it| {
+            it.map(|v| v.map(|x| (x as f32 / 32767.).max(-1.)))
+                .collect()
+        }),
+        DataType::I8 if accessor.normalized() => Iter::<[i8; 4]>::new(accessor, read)
+            .map(|it| it.map(|v| v.map(|x| (x as f32 / 127.).max(-1.))).collect()),
+        _ => None,
+    };
+    values.context("Invalid instance rotation accessor")
+}
+
+/// Read only the JSON chunk when deciding whether to use the prototype path.
+/// Reading a multi-GB binary payload a second time would dominate terrain load.
+pub fn needs_scene_instances(path: &Path) -> anyhow::Result<bool> {
+    use std::io::{Read, Seek};
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0; 4];
+    file.read_exact(&mut header)?;
+    let mut json = Vec::new();
+    if &header == b"glTF" {
+        let mut rest = [0; 16];
+        file.read_exact(&mut rest)?;
+        anyhow::ensure!(&rest[12..] == b"JSON", "Expected GLB JSON chunk");
+        let len = u32::from_le_bytes(rest[8..12].try_into()?) as u64;
+        file.take(len).read_to_end(&mut json)?;
+        anyhow::ensure!(json.len() as u64 == len, "Incomplete GLB JSON chunk");
+    } else {
+        file.rewind()?;
+        file.read_to_end(&mut json)?;
+    }
+    let gltf = gltf::Gltf::from_slice_without_validation(&json)?;
+    let mut meshes = std::collections::HashSet::new();
+    for node in gltf.nodes() {
+        if let Some(mesh) = node.mesh() {
+            if node.extension_value("EXT_mesh_gpu_instancing").is_some()
+                || !meshes.insert(mesh.index())
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn load_gpu_instancing_transforms(
@@ -287,9 +382,25 @@ fn load_gpu_instancing_transforms(
         return Ok(None);
     };
 
-    let Some(attributes) = extension.get("attributes").and_then(|value| value.as_object()) else {
-        return Ok(None);
-    };
+    let attributes = extension
+        .get("attributes")
+        .and_then(|value| value.as_object())
+        .context("Missing EXT_mesh_gpu_instancing attributes")?;
+    let mut count = None;
+    for index in attributes.values() {
+        let idx = index.as_u64().context("Invalid instance accessor index")? as usize;
+        let n = gltf
+            .accessors()
+            .nth(idx)
+            .context("Missing instance accessor")?
+            .count();
+        anyhow::ensure!(
+            n > 0 && count.unwrap_or(n) == n,
+            "Mismatched instance attribute counts"
+        );
+        count = Some(n);
+    }
+    let instance_count = count.context("Empty instance attributes")?;
 
     let translations = attributes
         .get("TRANSLATION")
@@ -307,16 +418,6 @@ fn load_gpu_instancing_transforms(
         .map(|index| read_accessor_vec3(gltf, buffers, index as usize))
         .transpose()?;
 
-    let instance_count = translations
-        .as_ref()
-        .map(|values| values.len())
-        .or_else(|| rotations.as_ref().map(|values| values.len()))
-        .or_else(|| scales.as_ref().map(|values| values.len()));
-
-    let Some(instance_count) = instance_count else {
-        return Ok(None);
-    };
-
     let mut transforms = Vec::with_capacity(instance_count);
     for instance_index in 0..instance_count {
         let translation = translations
@@ -332,9 +433,17 @@ fn load_gpu_instancing_transforms(
             .map(|values| values[instance_index])
             .unwrap_or([1.0, 1.0, 1.0]);
 
+        let q = Quat::from_array(rotation);
+        anyhow::ensure!(
+            q.is_finite()
+                && q.length_squared() > 1e-12
+                && Vec3::from(translation).is_finite()
+                && Vec3::from(scale).is_finite(),
+            "Invalid instance transform"
+        );
         transforms.push(Mat4::from_scale_rotation_translation(
             Vec3::from(scale),
-            Quat::from_xyzw(rotation[0], rotation[1], rotation[2], rotation[3]),
+            q.normalize(),
             Vec3::from(translation),
         ));
     }
@@ -379,6 +488,7 @@ pub fn load_gltf_scene_with_instancing(
         mesh: gltf::Mesh,
         buffers: &[bytes::Bytes],
         imgs: &[ImageSource],
+        path: &Path,
     ) -> usize {
         let mesh_index = mesh.index();
         if let Some(index) = prototype_by_mesh.get(&mesh.index()) {
@@ -388,7 +498,7 @@ pub fn load_gltf_scene_with_instancing(
         let prototype_index = prototypes.len();
         prototypes.push(GltfScenePrototype {
             source_mesh_index: mesh_index,
-            mesh: load_gltf_mesh(mesh, buffers, imgs),
+            mesh: load_gltf_mesh(mesh, buffers, imgs, path),
         });
         prototype_by_mesh.insert(mesh_index, prototype_index);
         prototype_index
@@ -397,6 +507,7 @@ pub fn load_gltf_scene_with_instancing(
     fn visit_node(
         gltf: &gltf::Document,
         node: &gltf::scene::Node,
+        path: &Path,
         xform: Mat4,
         buffers: &[bytes::Bytes],
         imgs: &[ImageSource],
@@ -407,8 +518,10 @@ pub fn load_gltf_scene_with_instancing(
         let node_xform = xform * Mat4::from_cols_array_2d(&node.transform().matrix());
 
         if let Some(mesh) = node.mesh() {
-            let prototype_index = ensure_prototype(prototypes, prototype_by_mesh, mesh, buffers, imgs);
-            if let Some(instance_transforms) = load_gpu_instancing_transforms(gltf, node, buffers)? {
+            let prototype_index =
+                ensure_prototype(prototypes, prototype_by_mesh, mesh, buffers, imgs, path);
+            if let Some(instance_transforms) = load_gpu_instancing_transforms(gltf, node, buffers)?
+            {
                 for instance_xform in instance_transforms {
                     instances.push(GltfSceneInstance {
                         prototype_index,
@@ -427,6 +540,7 @@ pub fn load_gltf_scene_with_instancing(
             visit_node(
                 gltf,
                 &child,
+                path,
                 node_xform,
                 buffers,
                 imgs,
@@ -439,15 +553,13 @@ pub fn load_gltf_scene_with_instancing(
         Ok(())
     }
 
-    let root_xform = Mat4::from_scale_rotation_translation(
-        Vec3::splat(scale),
-        rotation,
-        Vec3::ZERO,
-    );
+    let root_xform =
+        Mat4::from_scale_rotation_translation(Vec3::splat(scale), rotation, Vec3::ZERO);
     for node in scene.nodes() {
         visit_node(
             &gltf,
             &node,
+            path,
             root_xform,
             buffers.as_slice(),
             imgs.as_slice(),
@@ -610,6 +722,67 @@ fn load_gltf_material(
     )
 }
 
+/// Reads a `KHR_mesh_quantization` quantized TANGENT accessor
+/// (normalized `i16x4` or `i8x4`; the `gltf` crate returns `None` from `read_tangents()` for those).
+fn read_quantized_tangent_accessor(
+    acc: &gltf::Accessor,
+    buffers: &[bytes::Bytes],
+    vert_count: usize,
+) -> (Vec<[f32; 4]>, bool) {
+    let default = |out: &mut Vec<[f32; 4]>| {
+        out.resize(vert_count, [1.0, 0.0, 0.0, 0.0]);
+    };
+
+    let (elems, elem_size, denom): (usize, usize, f32) = match acc.data_type() {
+        gltf::accessor::DataType::I16 => (4, 2, 32767.0),
+        gltf::accessor::DataType::I8 => (4, 1, 127.0),
+        _ => return (vec![[1.0, 0.0, 0.0, 0.0]; vert_count], false),
+    };
+
+    let Some(view) = acc.view() else {
+        let mut out = Vec::new();
+        default(&mut out);
+        return (out, false);
+    };
+    if acc.dimensions() != gltf::accessor::Dimensions::Vec4 {
+        let mut out = Vec::new();
+        default(&mut out);
+        return (out, false);
+    }
+
+    let buffer: &[u8] = buffers[view.buffer().index()].as_ref();
+    let stride = view.stride().unwrap_or(elems * elem_size);
+    let base = view.offset() + acc.offset();
+    let mut out = Vec::with_capacity(vert_count);
+
+    for i in 0..vert_count {
+        let o = base + i * stride;
+        if o + elems * elem_size > buffer.len() {
+            out.push([1.0, 0.0, 0.0, 0.0]);
+            continue;
+        }
+
+        let raw = &buffer[o..o + elems * elem_size];
+        let decode = |k: usize| -> f32 {
+            let s = if elem_size == 2 {
+                i16::from_le_bytes([raw[k * 2], raw[k * 2 + 1]]) as f32
+            } else {
+                raw[k] as i8 as f32
+            };
+            (s / denom).clamp(-1.0, 1.0)
+        };
+
+        out.push([decode(0), decode(1), decode(2), decode(3)]);
+    }
+
+    (out, true)
+}
+
+pub fn pack_color_rgba8(c: [f32; 4]) -> u32 {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32 & 255;
+    q(c[0]) | (q(c[1]) << 8) | (q(c[2]) << 16) | (q(c[3]) << 24)
+}
+
 #[derive(Clone)]
 pub struct LoadGltfScene {
     pub path: PathBuf,
@@ -636,12 +809,31 @@ impl LazyWorker for LoadGltfScene {
         let (gltf, buffers, imgs) = crate::import_gltf::import(&self.path)
             .with_context(|| format!("Loading GLTF scene from {:?}", self.path))?;
 
+        anyhow::ensure!(
+            !gltf
+                .nodes()
+                .any(|n| n.extension_value("EXT_mesh_gpu_instancing").is_some()),
+            "Use the scene importer for EXT_mesh_gpu_instancing"
+        );
         if let Some(scene) = gltf.default_scene().or_else(|| gltf.scenes().next()) {
             let mut res: TriangleMesh = TriangleMesh::default();
 
+            // Deduplicate materials across primitives (Pass 44/45 Zion GLBs have 43 primitives
+            // all referencing `material: 0`, but with three 8192x8192 embedded maps each copy).
+            let mut material_cache: std::collections::HashMap<Option<usize>, u32> =
+                std::collections::HashMap::default();
+
             let mut process_node = |node: &gltf::scene::Node, xform: Mat4| {
                 if let Some(mesh) = node.mesh() {
-                    append_gltf_mesh(&mut res, mesh, xform, buffers.as_slice(), imgs.as_slice());
+                    append_gltf_mesh(
+                        &mut res,
+                        mesh,
+                        xform,
+                        &buffers,
+                        &imgs,
+                        &mut material_cache,
+                        &self.path,
+                    );
                 }
             };
 
@@ -652,6 +844,39 @@ impl LazyWorker for LoadGltfScene {
             );
             for node in scene.nodes() {
                 iter_gltf_node_tree(&node, xform, &mut process_node);
+            }
+
+            // Optional sibling `masks.bin`: 4 * total_verts bytes
+            // `[varnish, oxide, fresh_or_salt, roughness_u8]` in exact primitive vertex order.
+            // The roughness byte becomes the RGBA8 per-vertex color alpha; the shader-side
+            // `MESH_MATERIAL_FLAG_VERTEX_ALPHA_ROUGHNESS` flag consumes it.
+            if let Some(parent) = self.path.parent() {
+                let masks_path = parent.join("masks.bin");
+                match std::fs::read(&masks_path) {
+                    Ok(masks) if masks.len() == res.positions.len() * 4 => {
+                        for (v, c) in res.colors.iter_mut().enumerate() {
+                            c[3] = masks[v * 4 + 3] as f32 / 255.0;
+                        }
+                        let flag = MeshMaterialFlags::MESH_MATERIAL_FLAG_VERTEX_ALPHA_ROUGHNESS;
+                        for mat in res.materials.iter_mut() {
+                            mat.flags |= flag;
+                        }
+                        log::info!(
+                            "Loaded per-vertex roughness from {:?} ({} verts)",
+                            masks_path,
+                            res.positions.len()
+                        );
+                    }
+                    Ok(masks) if !masks.is_empty() => {
+                        log::warn!(
+                            "Ignoring {:?}: expected {} bytes (4/vertex), got {}",
+                            masks_path,
+                            res.positions.len() * 4,
+                            masks.len()
+                        );
+                    }
+                    _ => {}
+                }
             }
 
             Ok(res)
@@ -665,15 +890,42 @@ impl LazyWorker for LoadGltfScene {
 #[repr(C)]
 pub struct PackedVertex {
     pub pos: [f32; 3],
-    normal: u32,
+    pub normal: u32,
 }
 
-fn pack_unit_direction_11_10_11(x: f32, y: f32, z: f32) -> u32 {
+impl PackedVertex {
+    #[inline(always)]
+    pub fn from_pos_normal(pos: [f32; 3], n: [f32; 3]) -> Self {
+        Self {
+            pos,
+            normal: pack_unit_direction_11_10_11(n[0], n[1], n[2]),
+        }
+    }
+
+    #[inline(always)]
+    pub fn unpack_normal(&self) -> [f32; 3] {
+        unpack_unit_direction_11_10_11(self.normal)
+    }
+}
+
+#[inline(always)]
+pub fn pack_unit_direction_11_10_11(x: f32, y: f32, z: f32) -> u32 {
     let x = ((x.max(-1.0).min(1.0) * 0.5 + 0.5) * ((1u32 << 11u32) - 1u32) as f32) as u32;
     let y = ((y.max(-1.0).min(1.0) * 0.5 + 0.5) * ((1u32 << 10u32) - 1u32) as f32) as u32;
     let z = ((z.max(-1.0).min(1.0) * 0.5 + 0.5) * ((1u32 << 11u32) - 1u32) as f32) as u32;
 
     (z << 21) | (y << 11) | x
+}
+
+#[inline(always)]
+pub fn unpack_unit_direction_11_10_11(pck: u32) -> [f32; 3] {
+    [
+        (pck & ((1u32 << 11u32) - 1u32)) as f32 * (2.0 / ((1u32 << 11u32) - 1u32) as f32) - 1.0,
+        ((pck >> 11u32) & ((1u32 << 10u32) - 1u32)) as f32
+            * (2.0 / ((1u32 << 10u32) - 1u32) as f32)
+            - 1.0,
+        (pck >> 21u32) as f32 * (2.0 / ((1u32 << 11u32) - 1u32) as f32) - 1.0,
+    ]
 }
 
 #[repr(packed)]
@@ -1017,8 +1269,9 @@ def_asset! {
     PackedTriMesh {
         verts { Vec(PackedVertex) }
         uvs { Vec([f32; 2]) }
-        tangents { Vec([f32; 4]) }
-        colors { Vec([f32; 4]) }
+        uvs_packed { Vec(u32) }
+        tangents { Vec(u32) }
+        colors { Vec(u32) }
         indices { Vec(u32) }
         material_ids { Vec(u32) }
         materials { Vec(MeshMaterial) }
@@ -1031,7 +1284,7 @@ pub struct PackedTriangleMesh {
     pub verts: Vec<PackedVertex>,
     pub uvs: Vec<[f32; 2]>,
     pub tangents: Vec<[f32; 4]>,
-    pub colors: Vec<[f32; 4]>,
+    pub colors: Vec<u32>,
     pub indices: Vec<u32>,
     pub material_ids: Vec<u32>,
     pub materials: Vec<MeshMaterial>,
@@ -1039,6 +1292,20 @@ pub struct PackedTriangleMesh {
 }*/
 
 pub type PackedTriangleMesh = PackedTriMesh::Proto;
+
+fn pack_uv_unorm16(uv: [f32; 2]) -> u32 {
+    let u = (uv[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u32 & 0xffff;
+    let v = (uv[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u32 & 0xffff;
+    (v << 16) | u
+}
+
+fn pack_tangent_10_10_10_2(t: [f32; 4]) -> u32 {
+    let x = ((t[0].clamp(-1.0, 1.0) * 0.5 + 0.5) * 1023.0 + 0.5) as u32 & 1023;
+    let y = ((t[1].clamp(-1.0, 1.0) * 0.5 + 0.5) * 1023.0 + 0.5) as u32 & 1023;
+    let z = ((t[2].clamp(-1.0, 1.0) * 0.5 + 0.5) * 1023.0 + 0.5) as u32 & 1023;
+    let s = if t[3] >= 0.0 { 1u32 } else { 0u32 };
+    (s << 30) | (z << 20) | (y << 10) | x
+}
 
 pub fn pack_triangle_mesh(mesh: &TriangleMesh) -> PackedTriangleMesh {
     let mut verts: Vec<PackedVertex> = Vec::with_capacity(mesh.positions.len());
@@ -1076,13 +1343,58 @@ pub fn pack_triangle_mesh(mesh: &TriangleMesh) -> PackedTriangleMesh {
         })
         .collect();
 
+    // `colors` are packed as RGBA8 (4 B/vert). Keep the white elision only when no material
+    // consumes the per-vertex alpha roughness flag (masks.bin may only modify the alpha).
+    let vertex_roughness = mesh
+        .materials
+        .iter()
+        .any(|m| m.flags & MeshMaterialFlags::MESH_MATERIAL_FLAG_VERTEX_ALPHA_ROUGHNESS != 0);
+    let colors = if !vertex_roughness
+        && mesh.colors.iter().all(|c| {
+            (c[0] - 1.0).abs() < 1e-4
+                && (c[1] - 1.0).abs() < 1e-4
+                && (c[2] - 1.0).abs() < 1e-4
+                && (c[3] - 1.0).abs() < 1e-4
+        }) {
+        Vec::new()
+    } else {
+        mesh.colors.iter().copied().map(pack_color_rgba8).collect()
+    };
+
+    let tangents: Vec<u32> = mesh
+        .tangents
+        .iter()
+        .copied()
+        .map(pack_tangent_10_10_10_2)
+        .collect();
+
+    let material_ids = if mesh.material_ids.iter().all(|&id| id == 0) {
+        Vec::new()
+    } else {
+        mesh.material_ids.clone()
+    };
+
+    let (uvs, uvs_packed) = if mesh
+        .uvs
+        .iter()
+        .all(|uv| uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0)
+    {
+        (
+            Vec::new(),
+            mesh.uvs.iter().copied().map(pack_uv_unorm16).collect(),
+        )
+    } else {
+        (mesh.uvs.clone(), Vec::new())
+    };
+
     PackedTriangleMesh {
         verts,
-        uvs: mesh.uvs.clone(),
-        tangents: mesh.tangents.clone(),
-        colors: mesh.colors.clone(),
+        uvs,
+        uvs_packed,
+        tangents,
+        colors,
         indices: mesh.indices.clone(),
-        material_ids: mesh.material_ids.clone(),
+        material_ids,
         materials: mesh.materials.clone(),
         maps,
     }

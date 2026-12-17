@@ -43,14 +43,22 @@ enum RenderOverrideFlags {
     NO_NORMAL_MAPS = 1u << 1,
     FLIP_NORMAL_MAP_YZ = 1u << 2,
     NO_METAL = 1u << 3,
+    BLACK_BACKGROUND = 1u << 4,
+    FAST_INTERACTIVE_PT = 1u << 5,
+    DISABLE_SUB_MM_DETAIL = 1u << 6,
+    ZION_BEDDED = 1u << 7,
+    ZION_MINERAL = 1u << 8,
+    STONE_PT = 1u << 9,
+    RIVER_30C = 1u << 10,
+    RIVER_CLAY = 1u << 11,
 };
 
 struct RenderOverrides {
     uint flags;
     float material_roughness_scale;
 
-    uint pad0;
-    uint pad1;
+    float tex_lod_bias;
+    float albedo_mult;
 
     bool has_flag(RenderOverrideFlags flag) {
         return (flags & flag) != 0;

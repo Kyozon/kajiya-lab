@@ -26,7 +26,12 @@
 // Defines
 #define EPS                 1e-6
 #define PI                  3.14159265359
+#ifdef __METAL_VERSION__
+#define KJ_OUT thread float3 &
+#else
+#define KJ_OUT out float3
 #define INFINITY            1.0 / 0.0
+#endif
 #define PLANET_RADIUS       6371000
 #define PLANET_CENTER       float3(0, -PLANET_RADIUS, 0)
 #define ATMOSPHERE_HEIGHT   100000
@@ -59,7 +64,7 @@ float2 SphereIntersection (float3 rayStart, float3 rayDir, float3 sphereCenter, 
 	float d = b * b - 4 * a * c;
 	if (d < 0)
 	{
-		return -1;
+		return float2(-1,-1);
 	}
 	else
 	{
@@ -98,16 +103,16 @@ float AtmosphereHeight (float3 positionWS)
 }
 float DensityRayleigh (float h)
 {
-	return exp(-max(0, h / RAYLEIGH_HEIGHT));
+	return exp(-max(0.0f, h / RAYLEIGH_HEIGHT));
 }
 float DensityMie (float h)
 {
-	return exp(-max(0, h / MIE_HEIGHT));
+	return exp(-max(0.0f, h / MIE_HEIGHT));
 }
 float DensityOzone (float h)
 {
 	// The ozone layer is represented as a tent function with a width of 30km, centered around an altitude of 25km.
-	return max(0, 1 - abs(h - 25000.0) / 15000.0);
+	return max(0.0f, 1 - abs(h - 25000.0) / 15000.0);
 }
 float3 AtmosphereDensity (float h)
 {
@@ -129,7 +134,7 @@ float3 IntegrateOpticalDepth (float3 rayStart, float3 rayDir)
 	int    sampleCount  = 8;
 	float  stepSize     = rayLength / sampleCount;
 	
-	float3 opticalDepth = 0;
+	float3 opticalDepth = float3(0,0,0);
 
 	for (int i = 0; i < sampleCount; i++)
 	{
@@ -152,7 +157,7 @@ float3 IntegrateOpticalDepth (float3 rayStart, float3 rayDir)
     float  sampleDistributionExponent = 4;
 	
     float  prevRayTime  = 0;
-	float3 opticalDepth = 0;
+	float3 opticalDepth = float3(0,0,0);
 
 	for (int i = 1; i <= sampleCount; i++)
 	{
@@ -182,7 +187,7 @@ float3 Absorb (float3 opticalDepth)
 
 // Integrate scattering over a ray for a single directional light source.
 // Also return the transmittance for the same ray as we are already calculating the optical depth anyway.
-float3 IntegrateScattering (float3 rayStart, float3 rayDir, float rayLength, float3 lightDir, float3 lightColor, out float3 transmittance)
+float3 IntegrateScattering (float3 rayStart, float3 rayDir, float rayLength, float3 lightDir, float3 lightColor, KJ_OUT transmittance)
 {
 	// We can reduce the number of atmospheric samples required to converge by spacing them exponentially closer to the camera.
 	// This breaks space view however, so let's compensate for that with an exponent that "fades" to 1 as we leave the atmosphere.
@@ -206,9 +211,9 @@ float3 IntegrateScattering (float3 rayStart, float3 rayDir, float rayLength, flo
 
 	int    sampleCount  = 16;
 
-	float3 opticalDepth = 0;
-	float3 rayleigh     = 0;
-	float3 mie          = 0;
+	float3 opticalDepth = float3(0,0,0);
+	float3 rayleigh     = float3(0,0,0);
+	float3 mie          = float3(0,0,0);
 
 	float  prevRayTime  = 0;
 

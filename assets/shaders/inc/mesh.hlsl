@@ -15,6 +15,7 @@ struct Mesh {
     uint vertex_tangent_offset;
     uint mat_data_offset;
     uint index_offset;
+    uint flags;
 };
 
 struct Vertex {
@@ -45,7 +46,32 @@ VertexPacked pack_vertex(Vertex v) {
     return p;
 }
 
+float2 unpack_uv_unorm16(uint p) {
+    return float2(float(p & 0xffffu), float(p >> 16u)) * (1.0 / 65535.0);
+}
+
+float4 unpack_color_rgba8(uint p) {
+    return float4(
+        float(p & 255u),
+        float((p >> 8u) & 255u),
+        float((p >> 16u) & 255u),
+        float((p >> 24u) & 255u)
+    ) * (1.0 / 255.0);
+}
+
+float4 unpack_tangent_10_10_10_2(uint p) {
+    float3 v = float3(
+        float(p & 1023u),
+        float((p >> 10u) & 1023u),
+        float((p >> 20u) & 1023u)
+    ) * (2.0 / 1023.0) - 1.0;
+    float w = ((p >> 30u) & 1u) != 0u ? 1.0 : -1.0;
+    return float4(normalize(v), w);
+}
+
 static const uint MESH_MATERIAL_FLAG_EMISSIVE_USED_AS_LIGHT = 1;
+// Per-vertex roughness in the RGBA8 `COLOR_0` alpha (`masks.bin` roughness_u8).
+static const uint MESH_MATERIAL_FLAG_VERTEX_ALPHA_ROUGHNESS = 2;
 
 struct MeshMaterial {
     float base_color_mult[4];

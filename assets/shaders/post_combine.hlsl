@@ -1,4 +1,5 @@
 #include "inc/samplers.hlsl"
+#include "rt/stone_display.hlsl"
 #include "inc/uv.hlsl"
 #include "inc/frame_constants.hlsl"
 #include "inc/bindless_textures.hlsl"
@@ -114,6 +115,10 @@ void main(uint2 px: SV_DispatchThreadID, uint idx_within_group: SV_GroupIndex) {
     return;
 #endif
 
+    if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::STONE_PT)) {
+        output_tex[px] = float4(kj_display(input_tex[px].rgb * input_multiplier, contrast), 1);
+        return;
+    }
     float3 glare = rev_blur_pyramid_tex.SampleLevel(sampler_lnc, uv, 0).rgb;
     float3 col = input_tex[px].rgb;
 

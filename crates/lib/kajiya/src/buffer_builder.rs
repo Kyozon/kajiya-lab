@@ -151,6 +151,8 @@ impl BufferBuilder {
             })?;
         }
 
+        device.immediate_destroy_buffer(staging_buffer);
+
         Ok(())
     }
 }

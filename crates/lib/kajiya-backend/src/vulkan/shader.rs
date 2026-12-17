@@ -389,9 +389,10 @@ pub fn create_compute_pipeline(
     spirv: &[u8],
     desc: &ComputePipelineDesc,
 ) -> ComputePipeline {
+    let clean_spirv = super::ray_tracing::sanitize_spirv_for_reflection(spirv);
     let (descriptor_set_layouts, set_layout_info) = super::shader::create_descriptor_set_layouts(
         device,
-        &rspirv_reflect::Reflection::new_from_spirv(spirv)
+        &rspirv_reflect::Reflection::new_from_spirv(&clean_spirv)
             .unwrap()
             .get_descriptor_sets()
             .unwrap(),
@@ -827,7 +828,8 @@ pub fn create_raster_pipeline(
     let stage_layouts = shaders
         .iter()
         .map(|shader| {
-            rspirv_reflect::Reflection::new_from_spirv(&shader.code)
+            let clean = super::ray_tracing::sanitize_spirv_for_reflection(&shader.code);
+            rspirv_reflect::Reflection::new_from_spirv(&clean)
                 .unwrap()
                 .get_descriptor_sets()
                 .unwrap()

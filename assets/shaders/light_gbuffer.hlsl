@@ -57,6 +57,49 @@ DEFINE_WRC_BINDINGS(14)
 #include "inc/atmosphere.hlsl"
 #include "inc/sun.hlsl"
 
+float hlsl_hash3(float3 p) {
+    p = frac(p * 0.3183099 + 0.1);
+    p *= 17.0;
+    return frac(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+
+float hlsl_vnoise(float3 p) {
+    float3 i = floor(p);
+    float3 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hlsl_hash3(i + float3(0, 0, 0));
+    float n100 = hlsl_hash3(i + float3(1, 0, 0));
+    float n010 = hlsl_hash3(i + float3(0, 1, 0));
+    float n110 = hlsl_hash3(i + float3(1, 1, 0));
+    float n001 = hlsl_hash3(i + float3(0, 0, 1));
+    float n101 = hlsl_hash3(i + float3(1, 0, 1));
+    float n011 = hlsl_hash3(i + float3(0, 1, 1));
+    float n111 = hlsl_hash3(i + float3(1, 1, 1));
+    float nx00 = lerp(n000, n100, f.x);
+    float nx10 = lerp(n010, n110, f.x);
+    float nx01 = lerp(n001, n101, f.x);
+    float nx11 = lerp(n011, n111, f.x);
+    float nxy0 = lerp(nx00, nx10, f.y);
+    float nxy1 = lerp(nx01, nx11, f.y);
+    return lerp(nxy0, nxy1, f.z);
+}
+
+float hlsl_fbm3(float3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        v += a * hlsl_vnoise(p);
+        p = p * 2.03 + float3(13.7, 29.3, 7.1);
+        a *= 0.5;
+    }
+    return v;
+}
+
+float3 srgb_to_kajiya_hdr(float3 c_srgb) {
+    float3 c_lin = pow(saturate(c_srgb), 2.2);
+    return c_lin / max(1.0 - 0.55 * c_lin, 0.25);
+}
+
 [numthreads(8, 8, 1)]
 void main(in uint2 px : SV_DispatchThreadID) {
     float2 uv = get_uv(px, output_tex_size);
@@ -89,6 +132,11 @@ void main(in uint2 px : SV_DispatchThreadID) {
     }
 
     if (depth == 0.0) {
+        if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::BLACK_BACKGROUND)) {
+            temporal_output_tex[px] = float4(0, 0, 0, 1);
+            output_tex[px] = float4(0, 0, 0, 1);
+            return;
+        }
         // Render the sun disk
 
         // Allow the size to be changed, but don't go below the real sun's size,
@@ -256,5 +304,120 @@ void main(in uint2 px : SV_DispatchThreadID) {
     }
 
     //output = gbuffer.albedo;
+    [branch]
+    if (debug_shading_mode >= 10 && debug_shading_mode <= 19) {
+        int2 max_px = int2(output_tex_size.xy) - 1;
+        int2 px_l = clamp(int2(px) + int2(-1, 0), int2(0, 0), max_px);
+        int2 px_r = clamp(int2(px) + int2( 1, 0), int2(0, 0), max_px);
+        int2 px_d = clamp(int2(px) + int2( 0,-1), int2(0, 0), max_px);
+        int2 px_u = clamp(int2(px) + int2( 0, 1), int2(0, 0), max_px);
+
+        float3 N = normalize(gbuffer.normal);
+        float3 N_lx = depth_tex[px_l] > 0.0 ? normalize(GbufferDataPacked::from_uint4(asuint(gbuffer_tex[px_l])).unpack().normal) : N;
+        float3 N_rx = depth_tex[px_r] > 0.0 ? normalize(GbufferDataPacked::from_uint4(asuint(gbuffer_tex[px_r])).unpack().normal) : N;
+        float3 N_dy = depth_tex[px_d] > 0.0 ? normalize(GbufferDataPacked::from_uint4(asuint(gbuffer_tex[px_d])).unpack().normal) : N;
+        float3 N_uy = depth_tex[px_u] > 0.0 ? normalize(GbufferDataPacked::from_uint4(asuint(gbuffer_tex[px_u])).unpack().normal) : N;
+
+        float curv = saturate(2.4 * (length(N_rx - N_lx) + length(N_uy - N_dy)));
+        float clay_lit = lerp(0.36, 1.06, saturate(dot(N, to_light_norm) * 0.62 + 0.38) * lerp(0.52, 1.0, shadow_mask));
+
+        bool is_km = abs(pt_ws.x) > 500.0 || abs(pt_ws.z) > 500.0;
+        float3 P = is_km ? pt_ws.xyz : pt_ws.xyz * 22.0;
+
+        if (debug_shading_mode == 10) {
+            output = srgb_to_kajiya_hdr(N * 0.5 + 0.5);
+        } else if (debug_shading_mode == 11) {
+            float h_u = is_km ? saturate((pt_ws.y + 180.0) / 560.0) : saturate(pt_ws.y / 14.0);
+            float3 elev_col = h_u < 0.5
+                ? lerp(float3(0.04, 0.08, 0.20), float3(0.06, 0.28, 0.32), h_u * 2.0)
+                : lerp(float3(0.06, 0.28, 0.32), float3(0.32, 0.24, 0.15), (h_u - 0.5) * 2.0);
+            float curv_raw = length(N_rx - N_lx) + length(N_uy - N_dy);
+            float sharp_curv = smoothstep(0.48, 1.25, curv_raw);
+            float edge_glow = pow(sharp_curv, 1.4);
+            output = min(elev_col * (0.65 + 0.35 * clay_lit) + edge_glow * float3(0.55, 0.92, 0.85), 0.95);
+        } else if (debug_shading_mode == 12) {
+            output = gbuffer.albedo * 1.35;
+        } else if (debug_shading_mode == 13) {
+            float r_u = saturate((gbuffer.roughness - 0.38) / 0.60);
+            float3 r_col = r_u < 0.5
+                ? lerp(float3(0.12, 0.68, 0.92), float3(0.35, 0.82, 0.42), r_u * 2.0)
+                : lerp(float3(0.35, 0.82, 0.42), float3(0.88, 0.34, 0.22), (r_u - 0.5) * 2.0);
+            output = srgb_to_kajiya_hdr(r_col * (0.78 + 0.22 * clay_lit));
+        } else if (debug_shading_mode == 14) {
+            float gi_ao = saturate(dot(gi_irradiance, float3(0.299, 0.587, 0.114)) * 1.65);
+            float ao = saturate(gi_ao * (1.0 - 0.45 * curv));
+            output = srgb_to_kajiya_hdr(pow(ao, 0.85).xxx);
+        } else if (debug_shading_mode == 15) {
+            float3 Pw = P + 4.5 * float3(hlsl_fbm3(P * 0.018), hlsl_fbm3(P * 0.018 + 17.3), hlsl_fbm3(P * 0.018 + 41.7));
+            float p0 = Pw.x * cos(0.30) + Pw.z * sin(0.30);
+            float p1 = Pw.x * cos(1.82) + Pw.z * sin(1.82);
+            float p2 = Pw.x * cos(2.55) + Pw.z * sin(2.55);
+            float d0 = abs(frac(p0 / 28.0) - 0.5) * 28.0;
+            float d1 = abs(frac(p1 / 21.0) - 0.5) * 21.0;
+            float d2 = abs(frac(p2 / 14.0) - 0.5) * 14.0;
+            float master_joint = pow(1.0 - saturate(min(d0, d1) / 1.35), 2.5);
+            float sec_fissure = pow(1.0 - saturate(d2 / 0.55), 2.5);
+            float3 cell_p = Pw * float3(0.045, 0.022, 0.045) + 0.35 * float3(hlsl_fbm3(P * 0.03), hlsl_fbm3(P * 0.03 + 31.1), hlsl_fbm3(P * 0.03 + 67.4));
+            float3 cell_d = abs(frac(cell_p) - 0.5);
+            float block_cleav = smoothstep(0.43, 0.495, max(cell_d.x, max(cell_d.y, cell_d.z)));
+            float steep_mask = smoothstep(0.18, 0.50, 1.0 - saturate(N.y));
+            float curv_raw = length(N_rx - N_lx) + length(N_uy - N_dy);
+            float sharp_curv = smoothstep(0.48, 1.25, curv_raw);
+            float dihedral = pow(saturate(sharp_curv * 1.15), 1.8) * steep_mask;
+            float f_act = saturate(0.95 * master_joint * (0.25 + 0.75 * steep_mask)
+                + 0.65 * sec_fissure * steep_mask
+                + 0.70 * block_cleav * steep_mask
+                + 0.90 * dihedral);
+            float3 base_lin = float3(0.06, 0.07, 0.09) * clay_lit * 0.55;
+            float3 hot_col = f_act < 0.5
+                ? lerp(float3(0.45, 0.05, 0.04), float3(0.95, 0.34, 0.05), f_act * 2.0)
+                : lerp(float3(0.95, 0.34, 0.05), float3(1.0, 0.85, 0.35), (f_act - 0.5) * 2.0);
+            float3 hot_lin = min(srgb_to_kajiya_hdr(hot_col), 0.95);
+            output = lerp(base_lin, hot_lin, smoothstep(0.04, 0.85, f_act));
+        } else if (debug_shading_mode == 16) {
+            float steep = 1.0 - saturate(N.y);
+            float overhang = saturate(-N.y * 2.8);
+            float ridge_prom = saturate((is_km ? (pt_ws.y + 40.0) / 260.0 : pt_ws.y / 11.0)) * steep;
+            float stress = saturate(0.55 * steep * steep + 0.65 * overhang + 0.38 * ridge_prom + 0.30 * curv * steep);
+            float3 s_col = stress < 0.35
+                ? lerp(float3(0.12, 0.18, 0.36), float3(0.18, 0.62, 0.58), stress / 0.35)
+                : (stress < 0.70
+                    ? lerp(float3(0.18, 0.62, 0.58), float3(0.92, 0.22, 0.42), (stress - 0.35) / 0.35)
+                    : lerp(float3(0.92, 0.22, 0.42), float3(1.0, 0.94, 0.68), (stress - 0.70) / 0.30));
+            output = srgb_to_kajiya_hdr(s_col * (0.68 + 0.32 * clay_lit));
+        } else if (debug_shading_mode == 17) {
+            float steep = 1.0 - saturate(N.y);
+            float varn_glaze = saturate((0.80 - gbuffer.roughness) * 2.2) * smoothstep(0.22, 0.50, steep);
+            float pat = saturate(0.42 - dot(gbuffer.albedo, float3(0.33, 0.33, 0.33))) * 2.4 * (is_km ? saturate((180.0 - pt_ws.y) / 140.0) : 0.5);
+            float stream = smoothstep(0.46, 0.68, hlsl_fbm3(float3(P.x * 0.045, P.y * 0.003, P.z * 0.045))) * smoothstep(0.18, 0.48, steep);
+            float hyd = saturate(0.85 * varn_glaze + 0.60 * pat + 0.55 * stream);
+            float3 base_col = float3(0.26, 0.22, 0.19) * clay_lit;
+            float3 hyd_col = lerp(float3(0.10, 0.38, 0.86), float3(0.18, 0.86, 0.98), hyd);
+            output = srgb_to_kajiya_hdr(lerp(base_col, hyd_col, smoothstep(0.08, 0.82, hyd)));
+        } else if (debug_shading_mode == 18) {
+            float proj = P.x * 0.82 + P.z * 0.57 + P.y * 0.48 + 4.0 * hlsl_fbm3(P * 0.025);
+            float lam = 0.5 + 0.5 * sin(proj * 1.15);
+            float ex_win = smoothstep(0.38, 0.62, hlsl_fbm3(P * 0.012));
+            float crossbed = lam * ex_win;
+            float crest_polish = saturate(N.y - 0.55) * 2.2 * saturate((is_km ? (pt_ws.y + 30.0) / 220.0 : pt_ws.y / 10.0));
+            float3 base_col = float3(0.15, 0.16, 0.19) * clay_lit;
+            float3 c_srgb = lerp(base_col, float3(0.95, 0.74, 0.22) * (0.72 + 0.28 * clay_lit), crossbed * 0.88);
+            c_srgb = lerp(c_srgb, float3(0.28, 0.88, 0.72) * (0.72 + 0.28 * clay_lit), saturate(crest_polish * 0.85));
+            output = srgb_to_kajiya_hdr(c_srgb);
+        } else {
+            float steep = 1.0 - saturate(N.y);
+            float talus_slope = smoothstep(0.06, 0.18, steep) * (1.0 - smoothstep(0.45, 0.65, steep));
+            float silt_flat = smoothstep(0.72, 0.90, N.y) * gbuffer.roughness;
+            float clast = 0.55 + 0.45 * hlsl_fbm3(P * 0.65);
+            float t_amt = saturate(talus_slope * clast * 1.15);
+            float3 base_col = float3(0.14, 0.15, 0.17) * clay_lit;
+            float3 talus_col = lerp(float3(0.82, 0.44, 0.12), float3(0.78, 0.88, 0.24), t_amt) * (0.74 + 0.26 * clay_lit);
+            float3 c_srgb = lerp(base_col, talus_col, smoothstep(0.08, 0.75, t_amt));
+            c_srgb = lerp(c_srgb, float3(0.88, 0.68, 0.38) * (0.74 + 0.26 * clay_lit), saturate(silt_flat * 0.92));
+            output = srgb_to_kajiya_hdr(c_srgb);
+        }
+    }
+
+    temporal_output_tex[px] = float4(output, 1.0);
     output_tex[px] = float4(output, 1.0);
 }

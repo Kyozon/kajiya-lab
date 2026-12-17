@@ -501,4 +501,9 @@ impl Renderer {
     pub fn device(&self) -> &Arc<Device> {
         &self.device
     }
+
+    pub fn reset_temporal_state(&mut self) {
+        self.temporal_rg_state = Default::default();
+        self.compiled_rg = None;
+    }
 }

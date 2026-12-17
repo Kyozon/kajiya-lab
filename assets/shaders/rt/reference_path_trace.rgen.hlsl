@@ -72,6 +72,8 @@ float remap_unorm_to_gaussian(float x, float truncation) {
 	return inv_error_function(x * 2.0 - 1.0, truncation);
 }
 
+#include "stone_vulkan.hlsl"
+
 [shader("raygeneration")]
 void main() {
     const uint2 px = DispatchRaysIndex().xy;
@@ -123,12 +125,30 @@ void main() {
             RayCone ray_cone = pixel_ray_cone_from_image_height(
                 DispatchRaysDimensions().y
             );
+            if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::ZION_MINERAL)) {
+                // The dispatch height needs the vertical projection scale.
+                // Using the horizontal scale overfilters widescreen strata.
+                ray_cone.spread_angle = atan(2.0 * abs(frame_constants.view_constants.clip_to_view._22)
+                    / DispatchRaysDimensions().y);
+            }
 
             // Bias for texture sharpness
             ray_cone.spread_angle *= 0.3;
 
+            const bool fast_pt = frame_constants.render_overrides.has_flag(RenderOverrideFlags::FAST_INTERACTIVE_PT);
+            if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::STONE_PT)) {
+                float3 value = kj_stone(outgoing_ray.Origin, outgoing_ray.Direction, SUN_DIRECTION,
+                    frame_constants.sun_angular_radius_cos,
+                    frame_constants.render_overrides.has_flag(RenderOverrideFlags::BLACK_BACKGROUND),
+                    fast_pt, false, 1.0f, rng);
+                if (all(value >= 0.0)) radiance_sample_count_packed += float4(value, 1.0);
+                continue;
+            }
+            const uint max_path_len = fast_pt ? 3u : 12u;
+            const uint rr_start_len = fast_pt ? 2u : RUSSIAN_ROULETTE_START_PATH_LENGTH;
+
             [loop]
-            for (uint path_length = 0; path_length < MAX_EYE_PATH_LENGTH; ++path_length) {
+            for (uint path_length = 0; path_length < max_path_len; ++path_length) {
                 /*if (path_length == 1 && outgoing_ray.Direction.x > -0.8) {
                     throughput = 0;
                 } else {
@@ -147,6 +167,14 @@ void main() {
                     .trace(acceleration_structure);
 
                 if (primary_hit.is_hit) {
+                    if (frame_constants.render_overrides.has_flag(RenderOverrideFlags::ZION_BEDDED)) {
+                        // At Zion's 4.7 km easting one float ULP exceeds the
+                        // old ray TMin. Offset along the actual triangle, not
+                        // the material normal, before spawning any new rays.
+                        float3 ng = unpack_normal_11_10_11(asfloat(primary_hit.geometric_normal));
+                        float error = dot(abs(primary_hit.position), abs(ng)) * 2.3841858e-7;
+                        primary_hit.position += ng * max(error, 0.00015);
+                    }
                     // TODO
                     const float surface_spread_angle = 0.0;
                     ray_cone = ray_cone.propagate(surface_spread_angle, primary_hit.ray_t);
@@ -346,7 +374,7 @@ void main() {
                     }
 
                     // Russian roulette
-                    if (path_length >= RUSSIAN_ROULETTE_START_PATH_LENGTH) {
+                    if (path_length >= rr_start_len) {
                         const float rr_coin = uint_to_u01_float(hash1_mut(rng));
                         const float continue_p = max(gbuffer.albedo.r, max(gbuffer.albedo.g, gbuffer.albedo.b));
                         if (rr_coin > continue_p) {
@@ -356,9 +384,15 @@ void main() {
                         }
                     }
                 } else {
-                    total_radiance += throughput * sample_environment_light(outgoing_ray.Direction);
+                    if (!(0 == path_length && frame_constants.render_overrides.has_flag(RenderOverrideFlags::BLACK_BACKGROUND))) {
+                        total_radiance += throughput * sample_environment_light(outgoing_ray.Direction);
+                    }
                     break;
                 }
+            }
+
+            if (fast_pt) {
+                total_radiance = min(total_radiance, 12.0.xxx);
             }
 
             if (all(total_radiance >= 0.0)) {

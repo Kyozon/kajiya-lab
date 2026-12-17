@@ -10,6 +10,8 @@
 
 **Experimental real-time global illumination renderer made with Rust and Vulkan**
 
+[Lithos integration and build instructions](docs/lithos-renderer.md)
+
 [![Embark](https://img.shields.io/badge/embark-open%20source-blueviolet.svg)](https://embark.dev)
 [![Embark](https://img.shields.io/badge/discord-ark-%237289da.svg?logo=discord)](https://discord.gg/dAuKfZS)
 [![dependency status](https://deps.rs/repo/github/EmbarkStudios/kajiya/status.svg)](https://deps.rs/repo/github/EmbarkStudios/kajiya)

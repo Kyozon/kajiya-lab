@@ -60,6 +60,14 @@ impl AppState {
     }
 
     fn add_standalone_mesh(&mut self, path: PathBuf, mesh_scale: f32) -> anyhow::Result<()> {
+        if kajiya::asset::mesh::needs_scene_instances(&path)? {
+            return self.runtime.add_gltf_scene_instances(
+                &mut self.persisted,
+                &mut self.kajiya.world_renderer,
+                path,
+                mesh_scale,
+            );
+        }
         self.runtime.add_mesh_instance(
             &mut self.persisted,
             &mut self.kajiya.world_renderer,

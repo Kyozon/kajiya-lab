@@ -262,8 +262,11 @@ impl WorldRenderer {
                 .this_frame_out
         });
 
-        let mut final_post_input =
-            motion_blur(rg, &anti_aliased, &gbuffer_depth.depth, &reprojection_map);
+        let mut final_post_input = if self.enable_motion_blur {
+            motion_blur(rg, &anti_aliased, &gbuffer_depth.depth, &reprojection_map)
+        } else {
+            anti_aliased
+        };
 
         if let Some(tlas) = tlas.as_ref() {
             if matches!(self.debug_mode, RenderDebugMode::WorldRadianceCache) {
@@ -296,9 +299,12 @@ impl WorldRenderer {
         rg: &mut rg::TemporalRenderGraph,
         frame_desc: &WorldFrameDesc,
     ) -> rg::Handle<Image> {
+        let interactive = self.render_overrides.has_flag(
+            rust_shaders_shared::render_overrides::RenderOverrideFlags::FAST_INTERACTIVE_PT,
+        );
         let mut accum_img = rg
             .get_or_create_temporal(
-                "refpt.accum",
+                if interactive { "refpt.preview" } else { "refpt.accum" },
                 ImageDesc::new_2d(vk::Format::R32G32B32A32_SFLOAT, frame_desc.render_extent).usage(
                     vk::ImageUsageFlags::SAMPLED
                         | vk::ImageUsageFlags::STORAGE

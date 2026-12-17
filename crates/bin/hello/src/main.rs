@@ -18,9 +18,13 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    let car_mesh = kajiya
-        .world_renderer
-        .add_baked_mesh("/cache/336_lrm.mesh", AddMeshOptions::new())?;
+    let car_mesh = kajiya.world_renderer.add_baked_mesh(
+        format!(
+            "/cache/{}.mesh",
+            kajiya_asset_pipe::versioned_mesh_name("336_lrm")
+        ),
+        AddMeshOptions::new(),
+    )?;
 
     let car_inst = kajiya.world_renderer.add_instance(
         car_mesh,

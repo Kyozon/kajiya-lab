@@ -665,6 +665,10 @@ impl RuntimeState {
                 fn calculate_hash(t: &PathBuf) -> u64 {
                     let mut s = DefaultHasher::new();
                     t.hash(&mut s);
+                    if let Ok(meta) = std::fs::metadata(t) {
+                        meta.len().hash(&mut s);
+                        meta.modified().ok().hash(&mut s);
+                    }
                     s.finish()
                 }
 
@@ -673,14 +677,15 @@ impl RuntimeState {
                     Err(_) => calculate_hash(path),
                 };
 
-                let cached_mesh_name = format!("{:8.8x}", path_hash);
+                let source_name = format!("{:8.8x}", path_hash);
+                let cached_mesh_name = kajiya_asset_pipe::versioned_mesh_name(&source_name);
                 let cached_mesh_path = PathBuf::from(format!("/cache/{}.mesh", cached_mesh_name));
 
                 if !canonical_path_from_vfs(&cached_mesh_path).map_or(false, |path| path.exists()) {
                     kajiya_asset_pipe::process_mesh_asset(
                         kajiya_asset_pipe::MeshAssetProcessParams {
                             path: path.clone(),
-                            output_name: cached_mesh_name,
+                            output_name: source_name,
                             scale: 1.0,
                         },
                     )?;
@@ -737,13 +742,14 @@ impl RuntimeState {
         persisted: &mut PersistedState,
         world_renderer: &mut WorldRenderer,
         path: PathBuf,
+        scale: f32,
     ) -> anyhow::Result<()> {
         let scene_source = path.clone();
         let instances = kajiya_asset_pipe::process_gltf_scene_asset(
             kajiya_asset_pipe::MeshAssetProcessParams {
                 path,
                 output_name: String::new(),
-                scale: 1.0,
+                scale,
             },
         )?;
 
@@ -813,6 +819,7 @@ impl RuntimeState {
                                 persisted,
                                 world_renderer,
                                 path.clone(),
+                                1.0,
                             ) {
                                 log::error!("{:#}", err);
                             }

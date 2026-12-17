@@ -146,7 +146,13 @@ pub fn raster_meshes(
             let cb = api.cb;
 
             for (draw_idx, instance) in instances.into_iter().enumerate() {
+                if instance.transform.translation.y < -5000.0 {
+                    continue;
+                }
                 let mesh = &meshes[instance.mesh.0];
+                if mesh.index_count == 0 {
+                    continue;
+                }
 
                 raw_device.cmd_bind_index_buffer(
                     cb.raw,

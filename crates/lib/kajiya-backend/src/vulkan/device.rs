@@ -28,6 +28,79 @@ use std::{
 /// in the same shader stage.
 pub const RESERVED_DESCRIPTOR_COUNT: u32 = 32;
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkPhysicalDeviceClusterAccelerationStructureFeaturesNV {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut std::ffi::c_void,
+    pub cluster_acceleration_structure: vk::Bool32,
+}
+
+impl Default for VkPhysicalDeviceClusterAccelerationStructureFeaturesNV {
+    fn default() -> Self {
+        Self {
+            s_type: vk::StructureType::from_raw(1000569000),
+            p_next: std::ptr::null_mut(),
+            cluster_acceleration_structure: vk::FALSE,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkPhysicalDeviceClusterAccelerationStructurePropertiesNV {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut std::ffi::c_void,
+    pub max_vertices_per_cluster: u32,
+    pub max_triangles_per_cluster: u32,
+    pub cluster_scratch_byte_alignment: u32,
+    pub cluster_byte_alignment: u32,
+    pub cluster_template_byte_alignment: u32,
+    pub cluster_bottom_level_byte_alignment: u32,
+    pub cluster_template_bounds_byte_alignment: u32,
+    pub max_cluster_geometry_index: u32,
+}
+
+impl Default for VkPhysicalDeviceClusterAccelerationStructurePropertiesNV {
+    fn default() -> Self {
+        Self {
+            s_type: vk::StructureType::from_raw(1000569001),
+            p_next: std::ptr::null_mut(),
+            max_vertices_per_cluster: 0,
+            max_triangles_per_cluster: 0,
+            cluster_scratch_byte_alignment: 0,
+            cluster_byte_alignment: 0,
+            cluster_template_byte_alignment: 0,
+            cluster_bottom_level_byte_alignment: 0,
+            cluster_template_bounds_byte_alignment: 0,
+            max_cluster_geometry_index: 0,
+        }
+    }
+}
+
+pub type PfnGetClusterAccelerationStructureBuildSizesNV = unsafe extern "system" fn(
+    device: vk::Device,
+    p_info: *const super::ray_tracing::VkClusterAccelerationStructureInputInfoNV,
+    p_size_info: *mut vk::AccelerationStructureBuildSizesInfoKHR,
+);
+
+pub type PfnCmdBuildClusterAccelerationStructureIndirectNV = unsafe extern "system" fn(
+    command_buffer: vk::CommandBuffer,
+    p_command_infos: *const super::ray_tracing::VkClusterAccelerationStructureCommandsInfoNV,
+);
+
+#[derive(Clone, Copy)]
+pub struct ClusterAccelerationStructureExtNV {
+    pub properties: VkPhysicalDeviceClusterAccelerationStructurePropertiesNV,
+    pub get_build_sizes: PfnGetClusterAccelerationStructureBuildSizesNV,
+    pub cmd_build_indirect: PfnCmdBuildClusterAccelerationStructureIndirectNV,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VkPhysicalDeviceClusterAccelerationStructureFeaturesNV>() == 24);
+    assert!(std::mem::size_of::<VkPhysicalDeviceClusterAccelerationStructurePropertiesNV>() == 48);
+};
+
 pub struct Queue {
     pub raw: vk::Queue,
     pub family: QueueFamily,
@@ -158,6 +231,7 @@ pub struct Device {
     pub ray_tracing_pipeline_ext: khr::RayTracingPipeline,
     // pub ray_query_ext: khr::RayQuery,
     pub ray_tracing_pipeline_properties: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR,
+    pub clas_ext: Option<ClusterAccelerationStructureExtNV>,
 
     frames: [Mutex<Arc<DeviceFrame>>; 2],
 
@@ -247,6 +321,14 @@ impl Device {
             device_extension_names.extend(ray_tracing_extensions.iter());
         }
 
+        let clas_nv_supported = ray_tracing_enabled
+            && supported_extensions.contains("VK_NV_cluster_acceleration_structure")
+            && std::env::var_os("KAJIYA_DISABLE_CLAS").is_none();
+        if clas_nv_supported {
+            device_extension_names
+                .push(b"VK_NV_cluster_acceleration_structure\0".as_ptr() as *const c_char);
+        }
+
         if pdevice.presentation_requested {
             device_extension_names.push(khr::Swapchain::name().as_ptr());
         }
@@ -295,6 +377,8 @@ impl Device {
         let mut ray_tracing_pipeline_features =
             ash::vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
 
+        let mut clas_nv_features = VkPhysicalDeviceClusterAccelerationStructureFeaturesNV::default();
+
         unsafe {
             let instance = &pdevice.instance.raw;
 
@@ -313,6 +397,10 @@ impl Device {
             }
 
             let mut features2 = features2.build();
+            if clas_nv_supported {
+                clas_nv_features.p_next = features2.p_next;
+                features2.p_next = &mut clas_nv_features as *mut _ as *mut std::ffi::c_void;
+            }
 
             instance
                 .fp_v1_1()
@@ -418,6 +506,47 @@ impl Device {
             let ray_tracing_pipeline_properties =
                 khr::RayTracingPipeline::get_properties(&pdevice.instance.raw, pdevice.raw);
 
+            let clas_ext = if clas_nv_supported
+                && clas_nv_features.cluster_acceleration_structure != 0
+            {
+                let mut clas_props =
+                    VkPhysicalDeviceClusterAccelerationStructurePropertiesNV::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default();
+                props2.p_next = &mut clas_props as *mut _ as *mut std::ffi::c_void;
+                instance
+                    .fp_v1_1()
+                    .get_physical_device_properties2(pdevice.raw, &mut props2);
+
+                let f_sizes = instance.get_device_proc_addr(
+                    device.handle(),
+                    b"vkGetClusterAccelerationStructureBuildSizesNV\0".as_ptr() as *const c_char,
+                );
+                let f_build = instance.get_device_proc_addr(
+                    device.handle(),
+                    b"vkCmdBuildClusterAccelerationStructureIndirectNV\0".as_ptr() as *const c_char,
+                );
+                if let (Some(f_sizes), Some(f_build)) = (f_sizes, f_build) {
+                    eprintln!(
+                        "[Kajiya CLAS] VK_NV_cluster_acceleration_structure ENABLED: maxTris={} maxVerts={} clusterAlign={} blasAlign={} scratchAlign={} maxGeomIdx={}",
+                        clas_props.max_triangles_per_cluster,
+                        clas_props.max_vertices_per_cluster,
+                        clas_props.cluster_byte_alignment,
+                        clas_props.cluster_bottom_level_byte_alignment,
+                        clas_props.cluster_scratch_byte_alignment,
+                        clas_props.max_cluster_geometry_index,
+                    );
+                    Some(ClusterAccelerationStructureExtNV {
+                        properties: clas_props,
+                        get_build_sizes: std::mem::transmute(f_sizes),
+                        cmd_build_indirect: std::mem::transmute(f_build),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let crash_tracking_buffer = Self::create_buffer_impl(
                 &device,
                 &mut global_allocator,
@@ -439,6 +568,7 @@ impl Device {
                 ray_tracing_pipeline_ext,
                 // ray_query_ext,
                 ray_tracing_pipeline_properties,
+                clas_ext,
                 frames: [
                     Mutex::new(Arc::new(frame0)),
                     Mutex::new(Arc::new(frame1)),

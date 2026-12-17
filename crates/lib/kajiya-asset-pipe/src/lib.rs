@@ -6,11 +6,29 @@ use kajiya_asset::mesh::{
     load_gltf_scene_with_instancing, pack_triangle_mesh, GpuImage, LoadGltfScene, PackedTriMesh,
 };
 use smol::future;
-use std::{collections::hash_map::DefaultHasher, collections::HashSet, fs::File, hash::Hash, hash::Hasher, path::PathBuf, sync::Arc};
+use std::{
+    collections::hash_map::DefaultHasher,
+    collections::HashSet,
+    fs::File,
+    hash::Hash,
+    hash::Hasher,
+    io::{BufWriter, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use turbosloth::*;
 
 use anyhow::Result;
+
+/// Bumped whenever the packed `.mesh` on-disk layout changes
+/// (e.g. `colors` switched from RGBA32F to RGBA8 + `masks.bin` per-vertex roughness),
+/// so stale cached assets are automatically re-packed.
+pub const MESH_ASSET_FORMAT_VERSION: u32 = 3;
+
+pub fn versioned_mesh_name(output_name: &str) -> String {
+    format!("{}.v{MESH_ASSET_FORMAT_VERSION}", output_name)
+}
 
 pub struct MeshAssetProcessParams {
     pub path: PathBuf,
@@ -23,9 +41,18 @@ pub struct ProcessedGltfSceneInstance {
     pub transform: Affine3A,
 }
 
-fn calculate_hash(path: &PathBuf) -> u64 {
+// Both names are public in the fork and the workstation patch.
+pub type ProcessedGltfInstance = ProcessedGltfSceneInstance;
+
+fn calculate_hash(path: &PathBuf, opt: &MeshAssetProcessParams) -> u64 {
     let mut state = DefaultHasher::new();
     path.hash(&mut state);
+    if let Ok(meta) = std::fs::metadata(path) {
+        meta.len().hash(&mut state);
+        meta.modified().ok().hash(&mut state);
+    }
+    opt.output_name.hash(&mut state);
+    opt.scale.to_bits().hash(&mut state);
     state.finish()
 }
 
@@ -41,7 +68,11 @@ fn write_packed_mesh_images(
         let img_dst = PathBuf::from(format!("cache/{:8.8x}.image", img.identity()));
 
         match File::create(&img_dst) {
-            Ok(mut file) => loaded.flatten_into(&mut file),
+            Ok(file) => {
+                let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+                loaded.flatten_into(&mut writer);
+                writer.flush()?;
+            }
             Err(err) => {
                 if img_dst.exists() {
                     log::info!("Could not create {:?}; ignoring", img_dst);
@@ -62,18 +93,30 @@ fn write_packed_mesh_images(
 
         println!("Processing {} images...", image_count);
 
-        Parallel::new()
+        let (_, loaded) = Parallel::new()
             .each(0..num_cpus::get(), |_| {
                 future::block_on(ex.run(shutdown.recv()))
             })
             .finish(|| {
                 future::block_on(async {
-                    all_images.await.expect("Failed to load mesh images");
+                    let result = all_images.await;
                     drop(signal);
+                    result
                 })
             });
+        loaded?;
     }
 
+    Ok(())
+}
+
+fn write_mesh(mesh: &PackedTriMesh::Proto, name: &str) -> Result<()> {
+    let mut file = BufWriter::with_capacity(
+        8 * 1024 * 1024,
+        File::create(format!("cache/{}.mesh", name))?,
+    );
+    mesh.flatten_into(&mut file);
+    file.flush()?;
     Ok(())
 }
 
@@ -98,11 +141,8 @@ pub fn process_mesh_asset(opt: MeshAssetProcessParams) -> Result<()> {
         println!("Packing the mesh...");
         let mesh: PackedTriMesh::Proto = pack_triangle_mesh(mesh);
 
-        mesh.flatten_into(&mut File::create(format!(
-            "cache/{}.mesh",
-            opt.output_name
-        ))?);
-
+        let name = versioned_mesh_name(&opt.output_name);
+        write_mesh(&mesh, &name)?;
         let unique_images: Vec<Lazy<GpuImage::Proto>> = mesh
             .maps
             .into_iter()
@@ -118,21 +158,26 @@ pub fn process_mesh_asset(opt: MeshAssetProcessParams) -> Result<()> {
     Ok(())
 }
 
-pub fn process_gltf_scene_asset(opt: MeshAssetProcessParams) -> Result<Vec<ProcessedGltfSceneInstance>> {
+pub fn process_gltf_scene_asset(
+    opt: MeshAssetProcessParams,
+) -> Result<Vec<ProcessedGltfSceneInstance>> {
     let lazy_cache = LazyCache::create();
 
     std::fs::create_dir_all("cache")?;
 
     let scene = load_gltf_scene_with_instancing(&opt.path, opt.scale, Quat::IDENTITY)?;
     let scene_hash = match opt.path.canonicalize() {
-        Ok(canonical) => calculate_hash(&canonical),
-        Err(_) => calculate_hash(&opt.path),
+        Ok(canonical) => calculate_hash(&canonical, &opt),
+        Err(_) => calculate_hash(&opt.path, &opt),
     };
 
     let mut prototype_paths = Vec::with_capacity(scene.prototypes.len());
     let mut unique_images: HashSet<Lazy<GpuImage::Proto>> = HashSet::new();
     for prototype in scene.prototypes {
-        let output_name = format!("{:8.8x}_{:04x}", scene_hash, prototype.source_mesh_index);
+        let output_name = versioned_mesh_name(&format!(
+            "{:016x}_{:04x}",
+            scene_hash, prototype.source_mesh_index
+        ));
         let output_path = PathBuf::from(format!("cache/{}.mesh", output_name));
         let virtual_path = PathBuf::from(format!("/cache/{}.mesh", output_name));
         let packed: PackedTriMesh::Proto = pack_triangle_mesh(&prototype.mesh);
@@ -140,7 +185,7 @@ pub fn process_gltf_scene_asset(opt: MeshAssetProcessParams) -> Result<Vec<Proce
         unique_images.extend(packed.maps.iter().cloned());
 
         if !output_path.exists() {
-            packed.flatten_into(&mut File::create(&output_path)?);
+            write_mesh(&packed, &output_name)?;
         }
 
         prototype_paths.push(virtual_path);
@@ -148,6 +193,7 @@ pub fn process_gltf_scene_asset(opt: MeshAssetProcessParams) -> Result<Vec<Proce
 
     write_packed_mesh_images(&lazy_cache, unique_images.into_iter().collect())?;
 
+    println!("Done.");
     Ok(scene
         .instances
         .into_iter()
